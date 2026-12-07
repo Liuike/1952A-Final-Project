@@ -1,0 +1,26 @@
+# Python & Bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+.work/
+
+# Office / OS Temp Files
+~$*.pptx
+~$*.docx
+~$*.xlsx
+.DS_Store
+Thumbs.db
+
+# Large Runtime Checkpoints / Raw Pretrained Backbones / Logs
+*.log
+*.out
+*.err
+artifacts/smoke/
+**/ViT-B-32.pt
+**/dinov2_vits14*.pth
+**/option_policy_*.pt
+**/itr_*.pt

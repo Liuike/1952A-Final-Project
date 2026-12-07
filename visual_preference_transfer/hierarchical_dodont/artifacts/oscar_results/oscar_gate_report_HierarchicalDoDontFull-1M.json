@@ -1,0 +1,281 @@
+{
+  "expected_package_sha256": "e07607eb612da8f85c0808916b56a6d8c72d8167196504ea43573acf56ef99fa",
+  "gate1": {
+    "gate": "Gate1_Replication",
+    "metrics": {
+      "dodont_bins": 9.333333333333334,
+      "dodont_upright_final_half": 0.5241666666666667,
+      "metra_bins": 8.333333333333334,
+      "metra_upright_final_half": 0.47527777777777774,
+      "min_measured_env_steps": 1000000,
+      "n_dodont_distinct_seeds": 3,
+      "n_metra_distinct_seeds": 3
+    },
+    "reasons": [
+      "upright_threshold_not_met"
+    ],
+    "status": "FAILED"
+  },
+  "gate2": {
+    "gate": "Gate2_SharedManifold",
+    "locked_target_audit": {
+      "active_non_tie_pair_count": 348,
+      "clean_window_count": 736,
+      "embodiment_leakage_probe": {
+        "chance": 0.25,
+        "embodiments": [
+          "quad_nominal",
+          "quad_target_long_light",
+          "quad_target_short_heavy",
+          "quad_target_weak_actuator"
+        ],
+        "num_embodiments": 4,
+        "probe_ran": true,
+        "probe_test_acc": 0.5913461446762085,
+        "test_samples": 208,
+        "train_samples": 528
+      },
+      "embodiments_present": [
+        "quad_nominal",
+        "quad_target_long_light",
+        "quad_target_short_heavy",
+        "quad_target_weak_actuator"
+      ],
+      "frozen_phase_acc": 0.873641304347826,
+      "hard_ood_rate": 0.002717391304347826,
+      "package_sha256": "e07607eb612da8f85c0808916b56a6d8c72d8167196504ea43573acf56ef99fa",
+      "per_phase_preference": {
+        "idle": {
+          "active": false,
+          "kendall_tau": 0.17757009345794392,
+          "non_tie_pairs": 214,
+          "pair_acc": 0.5887850467289719,
+          "proxy_kinematic_tau": 0.1948234116912444
+        },
+        "startup": {
+          "active": false,
+          "kendall_tau": 0.6,
+          "non_tie_pairs": 75,
+          "pair_acc": 0.8,
+          "proxy_kinematic_tau": 0.29814239699997197
+        },
+        "steady": {
+          "active": true,
+          "kendall_tau": 0.6871508379888268,
+          "non_tie_pairs": 179,
+          "pair_acc": 0.8435754189944135,
+          "proxy_kinematic_tau": 0.45463174905752124
+        },
+        "stop": {
+          "active": false,
+          "kendall_tau": null,
+          "non_tie_pairs": 0,
+          "pair_acc": null,
+          "proxy_kinematic_tau": null
+        },
+        "transition": {
+          "active": true,
+          "kendall_tau": 0.6923076923076923,
+          "non_tie_pairs": 169,
+          "pair_acc": 0.8461538461538461,
+          "proxy_kinematic_tau": 0.4746841116016497
+        }
+      },
+      "preference_kendall_tau_active": 0.6896551724137931,
+      "preference_pair_acc_active": 0.8448275862068966,
+      "preference_source": "proxy_kinematic_v1",
+      "proxy_kinematic_kendall_tau_active": 0.46465793032958547,
+      "retrieval": {
+        "chance_top1": 0.25,
+        "num_queries": 736,
+        "paired_top1_exact": 1.0,
+        "present_phases": [
+          "idle",
+          "startup",
+          "steady",
+          "transition"
+        ],
+        "top1_phase_acc": 1.0,
+        "top5_phase_acc": 1.0
+      },
+      "split_label": "locked_target_audit"
+    },
+    "locked_target_failures": [],
+    "locked_target_numeric_pass": true,
+    "locked_target_valid_evidence": true,
+    "reasons": [
+      "proxy_preferences_only"
+    ],
+    "source_val": {
+      "active_non_tie_pair_count": 377,
+      "clean_window_count": 368,
+      "embodiment_leakage_probe": {
+        "chance": 0.5,
+        "embodiments": [
+          "quad_heavy_source",
+          "quad_nominal"
+        ],
+        "num_embodiments": 2,
+        "probe_ran": true,
+        "probe_test_acc": 0.8365384340286255,
+        "test_samples": 104,
+        "train_samples": 264
+      },
+      "embodiments_present": [
+        "quad_heavy_source",
+        "quad_nominal"
+      ],
+      "frozen_phase_acc": 0.8668478260869565,
+      "hard_ood_rate": 0.0,
+      "package_sha256": "e07607eb612da8f85c0808916b56a6d8c72d8167196504ea43573acf56ef99fa",
+      "per_phase_preference": {
+        "idle": {
+          "active": false,
+          "kendall_tau": 0.13901345291479822,
+          "non_tie_pairs": 223,
+          "pair_acc": 0.5695067264573991,
+          "proxy_kinematic_tau": 0.17922601629911672
+        },
+        "startup": {
+          "active": false,
+          "kendall_tau": 0.6,
+          "non_tie_pairs": 20,
+          "pair_acc": 0.8,
+          "proxy_kinematic_tau": 0.3086066999241838
+        },
+        "steady": {
+          "active": true,
+          "kendall_tau": 0.7172774869109948,
+          "non_tie_pairs": 191,
+          "pair_acc": 0.8586387434554974,
+          "proxy_kinematic_tau": 0.45260771707997954
+        },
+        "stop": {
+          "active": false,
+          "kendall_tau": null,
+          "non_tie_pairs": 0,
+          "pair_acc": null,
+          "proxy_kinematic_tau": null
+        },
+        "transition": {
+          "active": true,
+          "kendall_tau": 0.7096774193548387,
+          "non_tie_pairs": 186,
+          "pair_acc": 0.8548387096774194,
+          "proxy_kinematic_tau": 0.46119178997485544
+        }
+      },
+      "preference_kendall_tau_active": 0.713527851458886,
+      "preference_pair_acc_active": 0.8567639257294429,
+      "preference_source": "proxy_kinematic_v1",
+      "proxy_kinematic_kendall_tau_active": 0.4568997535274175,
+      "retrieval": {
+        "chance_top1": 0.25,
+        "num_queries": 368,
+        "paired_top1_exact": 1.0,
+        "present_phases": [
+          "idle",
+          "startup",
+          "steady",
+          "transition"
+        ],
+        "top1_phase_acc": 1.0,
+        "top5_phase_acc": 1.0
+      },
+      "split_label": "source_val"
+    },
+    "source_val_failures": [
+      "embodiment_leakage_above_0.75"
+    ],
+    "source_val_numeric_pass": false,
+    "source_val_valid_evidence": true,
+    "status": "NOT_EVALUATED"
+  },
+  "gate3": {
+    "expected_package_sha256": "e07607eb612da8f85c0808916b56a6d8c72d8167196504ea43573acf56ef99fa",
+    "gate": "Gate3_EndToEndHeldout",
+    "passing_embodiments": [],
+    "per_embodiment": {
+      "quad_target_long_light": {
+        "active_expert_fraction": 0.03117066666666664,
+        "hierarchical_bins": 8.333333333333334,
+        "hierarchical_stable_skills": 0.0,
+        "hierarchical_upright": 0.5583333333333332,
+        "metra_bins": 9.0,
+        "metra_stable_skills": 0.0,
+        "metra_upright": 0.541388888888889,
+        "n_hierarchical_distinct_seeds": 3,
+        "n_metra_distinct_seeds": 3,
+        "numeric_pass": false
+      },
+      "quad_target_short_heavy": {
+        "active_expert_fraction": 0.051619666666666654,
+        "hierarchical_bins": 5.666666666666667,
+        "hierarchical_stable_skills": 0.0,
+        "hierarchical_upright": 0.7980555555555555,
+        "metra_bins": 5.333333333333333,
+        "metra_stable_skills": 0.0,
+        "metra_upright": 0.7169444444444445,
+        "n_hierarchical_distinct_seeds": 3,
+        "n_metra_distinct_seeds": 3,
+        "numeric_pass": false
+      },
+      "quad_target_weak_actuator": {
+        "active_expert_fraction": 0.06351600000000002,
+        "hierarchical_bins": 7.0,
+        "hierarchical_stable_skills": 0.0,
+        "hierarchical_upright": 0.4838888888888888,
+        "metra_bins": 7.333333333333333,
+        "metra_stable_skills": 0.0,
+        "metra_upright": 0.5727777777777777,
+        "n_hierarchical_distinct_seeds": 3,
+        "n_metra_distinct_seeds": 3,
+        "numeric_pass": false
+      }
+    },
+    "reasons": [
+      "proxy_preferences_only"
+    ],
+    "status": "NOT_EVALUATED"
+  },
+  "gate4": {
+    "gate": "Gate4_Respecialization",
+    "passing_embodiments": [],
+    "per_embodiment": {
+      "quad_target_long_light": {
+        "distinct_stable_skills_mean": 0.0,
+        "energy_proxy_mean": 0.5420923634473649,
+        "fall_rate_mean": 0.4444444444444444,
+        "metra_energy_proxy_mean": 0.5646789167448878,
+        "n_hierarchical_distinct_seeds": 3,
+        "n_metra_distinct_seeds": 3,
+        "numeric_pass": false,
+        "startup_steady_attainment_mean": 0.0
+      },
+      "quad_target_short_heavy": {
+        "distinct_stable_skills_mean": 0.0,
+        "energy_proxy_mean": 0.5566391440305031,
+        "fall_rate_mean": 0.15277777777777776,
+        "metra_energy_proxy_mean": 0.535849093215333,
+        "n_hierarchical_distinct_seeds": 3,
+        "n_metra_distinct_seeds": 3,
+        "numeric_pass": false,
+        "startup_steady_attainment_mean": 0.0
+      },
+      "quad_target_weak_actuator": {
+        "distinct_stable_skills_mean": 0.0,
+        "energy_proxy_mean": 0.5409788937970168,
+        "fall_rate_mean": 0.48611111111111116,
+        "metra_energy_proxy_mean": 0.5692948864524564,
+        "n_hierarchical_distinct_seeds": 3,
+        "n_metra_distinct_seeds": 3,
+        "numeric_pass": false,
+        "startup_steady_attainment_mean": 0.0
+      }
+    },
+    "reasons": [
+      "proxy_preferences_only"
+    ],
+    "status": "NOT_EVALUATED"
+  }
+}

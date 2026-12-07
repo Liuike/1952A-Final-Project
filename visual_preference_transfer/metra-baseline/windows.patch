@@ -1,0 +1,57 @@
+diff --git a/garaged/src/garage/sampler/parallel_sampler.py b/garaged/src/garage/sampler/parallel_sampler.py
+index 1adf141..a952cd6 100644
+--- a/garaged/src/garage/sampler/parallel_sampler.py
++++ b/garaged/src/garage/sampler/parallel_sampler.py
+@@ -35,13 +35,15 @@ def initialize(n_parallel):
+     # In the meantime, all the process in parallel sampler remain in the zombie
+     # state since the parent cannot proceed with their clean up.
+     try:
+-        signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT])
++        if hasattr(signal, 'pthread_sigmask'):
++            signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT])
+         singleton_pool.initialize(n_parallel)
+         singleton_pool.run_each(_worker_init,
+                                 [(id, )
+                                  for id in range(singleton_pool.n_parallel)])
+     finally:
+-        signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGINT])
++        if hasattr(signal, 'pthread_sigmask'):
++            signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGINT])
+ 
+ 
+ def _get_scoped_g(g, scope):
+diff --git a/tests/main.py b/tests/main.py
+index fd4f1ce..e344f6d 100644
+--- a/tests/main.py
++++ b/tests/main.py
+@@ -16,7 +16,9 @@ import sys
+ import platform
+ import torch.multiprocessing as mp
+ 
+-if 'mac' in platform.platform():
++if os.name == 'nt':
++    os.environ.setdefault('MUJOCO_GL', 'glfw')
++elif 'mac' in platform.platform():
+     pass
+ else:
+     os.environ['MUJOCO_GL'] = 'egl'
+@@ -160,7 +162,8 @@ def get_exp_name():
+ 
+ def get_log_dir():
+     exp_name, exp_name_prefix = get_exp_name()
+-    assert len(exp_name) <= os.pathconf('/', 'PC_NAME_MAX')
++    if hasattr(os, 'pathconf'):
++        assert len(exp_name) <= os.pathconf('/', 'PC_NAME_MAX')
+     # Resolve symlinks to prevent runs from crashing in case of home nfs crashing.
+     log_dir = os.path.realpath(os.path.join(EXP_DIR, args.run_group, exp_name))
+     assert not os.path.exists(log_dir), f'The following path already exists: {log_dir}'
+@@ -263,7 +266,8 @@ def make_env(args, max_path_length):
+     return env
+ 
+ 
+-@wrap_experiment(log_dir=get_log_dir(), name=get_exp_name()[0])
++@wrap_experiment(log_dir=get_log_dir(), name=get_exp_name()[0],
++                 archive_launch_repo=os.name != 'nt')
+ def run(ctxt=None):
+     if 'WANDB_API_KEY' in os.environ:
+         wandb_output_dir = tempfile.mkdtemp()

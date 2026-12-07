@@ -1,0 +1,101 @@
+{
+  "all_targets_met_criterion": false,
+  "duplicate_keys": [],
+  "exp_group_dir": "/oscar/scratch/ezhan153/metra-quadruped-1952a/hierarchical_dodont/exp/BehaviorTransfer-1M",
+  "invalid_runs": [],
+  "matrix_complete": true,
+  "missing_cells": [],
+  "per_target": {
+    "cheetah": {
+      "complete": true,
+      "criterion_met": false,
+      "delta_primary_mean": -0.00119417940810259,
+      "endpoint_spread_retention": 0.885023196173299,
+      "guided_primary_mean": 0.00991146686924848,
+      "guided_spread_mean": 0.061131056942881845,
+      "metra_primary_mean": 0.01110564627735107,
+      "metra_spread_mean": 0.06907283018931358,
+      "missing_cells": [],
+      "n_paired_seeds": 3,
+      "n_positive_seeds": 1,
+      "paired_seeds": [
+        {
+          "delta_primary": -0.005369251119313974,
+          "guided_primary": 0.008456523925250474,
+          "guided_spread": 0.05370251749743892,
+          "guided_upright_final_half": 1.0,
+          "metra_primary": 0.013825775044564448,
+          "metra_spread": 0.07638705789216213,
+          "metra_upright_final_half": 1.0,
+          "seed": 0
+        },
+        {
+          "delta_primary": -0.0035754387318881658,
+          "guided_primary": 0.007444993689349279,
+          "guided_spread": 0.059323758798239055,
+          "guided_upright_final_half": 1.0,
+          "metra_primary": 0.011020432421237444,
+          "metra_spread": 0.08982445893274336,
+          "metra_upright_final_half": 1.0,
+          "seed": 1
+        },
+        {
+          "delta_primary": 0.0053621516268943705,
+          "guided_primary": 0.013832882993145687,
+          "guided_spread": 0.07036689453296754,
+          "guided_upright_final_half": 1.0,
+          "metra_primary": 0.008470731366251316,
+          "metra_spread": 0.04100697374303526,
+          "metra_upright_final_half": 1.0,
+          "seed": 2
+        }
+      ]
+    },
+    "quad_target_long_light": {
+      "complete": true,
+      "criterion_met": false,
+      "delta_primary_mean": -0.021072838483113032,
+      "endpoint_spread_retention": 1.0362453391749058,
+      "guided_primary_mean": 0.3563284850736336,
+      "guided_spread_mean": 1.2228869145864893,
+      "metra_primary_mean": 0.37740132355674666,
+      "metra_spread_mean": 1.180113307491635,
+      "missing_cells": [],
+      "n_paired_seeds": 3,
+      "n_positive_seeds": 1,
+      "paired_seeds": [
+        {
+          "delta_primary": -0.05833065418804423,
+          "guided_primary": 0.30886405346092144,
+          "guided_spread": 1.3177737581655975,
+          "guided_upright_final_half": 0.31625,
+          "metra_primary": 0.36719470764896567,
+          "metra_spread": 1.0693530706522487,
+          "metra_upright_final_half": 0.49015625,
+          "seed": 0
+        },
+        {
+          "delta_primary": -0.05144017339430229,
+          "guided_primary": 0.37970869840821636,
+          "guided_spread": 1.210850664726163,
+          "guided_upright_final_half": 0.5598958333333334,
+          "metra_primary": 0.43114887180251865,
+          "metra_spread": 1.1810197018800763,
+          "metra_upright_final_half": 0.7267708333333333,
+          "seed": 1
+        },
+        {
+          "delta_primary": 0.04655231213300737,
+          "guided_primary": 0.3804127033517631,
+          "guided_spread": 1.1400363208677073,
+          "guided_upright_final_half": 0.6022395833333333,
+          "metra_primary": 0.3338603912187557,
+          "metra_spread": 1.2899671499425802,
+          "metra_upright_final_half": 0.3559375,
+          "seed": 2
+        }
+      ]
+    }
+  },
+  "protocol_version": "behavior_transfer_eval_v2"
+}
