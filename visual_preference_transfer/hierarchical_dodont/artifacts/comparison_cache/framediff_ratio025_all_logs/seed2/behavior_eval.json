@@ -1,0 +1,33 @@
+{
+  "action_repeat": 2,
+  "checkpoint_path": "/oscar/scratch/ezhan153/metra-quadruped-1952a/hierarchical_dodont/exp/FrameDiffRatio025-Norm2M/quad_long_light_framediff_ratio025__seed2__rho0.25__m0.005__ep1250__to100__fd66352eb5__norm-3d22faf7/option_policy_final.pt",
+  "checkpoint_sha256": "89918b357c57ff7963d6e9208f9d61a95bd45dc8322905fa99753e27fa3545e1",
+  "dim_option": 4,
+  "discrete": false,
+  "endpoint_spread_median": 10.870479707878618,
+  "mean_substeps_executed": 400.0,
+  "native_dmc_reward_mean": 0.4239017089750301,
+  "net_displacement_m": 8.539041771764355,
+  "normalize_obs": true,
+  "num_rollouts": 96,
+  "num_skills": 32,
+  "obs_normalizer_sha256": "3d22faf7bec5c2f2f92052f2924b50e1abfb653f71908a9a36a58536cb3e54bf",
+  "per_reset_endpoint_spreads": [
+    11.194323091615086,
+    10.443010123213927,
+    10.974105908806841
+  ],
+  "primary_locomotion_mean": 0.5213386028251993,
+  "protocol_version": "behavior_transfer_eval_v2",
+  "reset_seeds": [
+    101,
+    102,
+    103
+  ],
+  "skill_seed": 2026,
+  "steps": 200,
+  "target_name": "quad_target_long_light",
+  "upright_final_half_frac": 0.59625,
+  "upright_gated_score_mean": 0.5213386028251993,
+  "upright_mean": 0.5109446629456208
+}
