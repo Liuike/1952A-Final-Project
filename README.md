@@ -6,17 +6,6 @@ All project code, documentation, presentations, figures, rollout videos, source 
 
 ---
 
-## Research Poster Preview
-
-![CS1952A Research Poster](visual_preference_transfer/presentation/CS1952A_Visual_Preference_Transfer_Poster.png)
-
-### Presentations & Poster Deliverables
-- **48×36 Research Poster:** [PDF (Print-Ready)](visual_preference_transfer/presentation/CS1952A_Visual_Preference_Transfer_Poster.pdf) · [PPTX (Editable)](visual_preference_transfer/presentation/CS1952A_Visual_Preference_Transfer_Poster.pptx) · [PNG (2400×1800)](visual_preference_transfer/presentation/CS1952A_Visual_Preference_Transfer_Poster.png)
-- **3-Minute Pitch Deck (6 Slides + Timed Speaker Notes):** [CS1952A_Visual_Preference_Transfer_3min.pptx](visual_preference_transfer/presentation/CS1952A_Visual_Preference_Transfer_3min.pptx)
-- **Full Technical Slide Deck (12 Slides):** [CS1952A_Visual_Preference_Transfer_Slides.pptx](visual_preference_transfer/presentation/CS1952A_Visual_Preference_Transfer_Slides.pptx)
-
----
-
 ## Key Results (Matched 2M-Step State-Normalized METRA, 3 Seeds / Arm)
 
 Using a frozen posture-gated **DINOv2 v2** visual preference scorer fitted on just **8 video clips of one nominal tan quadruped** (4 upright walk `"Do"`, 4 random `"Don't"`; **no target preference labels used to fit the scorer**) and one shared dimensionless target std ratio ($\rho = 0.25$) with detached additive SAC shaping $r_{\text{SAC}} = \mathrm{sg}(r_M + \lambda_{\text{eff}} s_t)$:
