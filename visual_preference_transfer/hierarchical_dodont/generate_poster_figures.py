@@ -13,6 +13,11 @@ from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 import numpy as np
 from PIL import Image
 
+if __package__:
+    from .benchmark_manifest import resolve_published_benchmark_artifacts
+else:
+    from benchmark_manifest import resolve_published_benchmark_artifacts
+
 
 _THIS_DIR = Path(__file__).resolve().parent
 _CACHE_DIR = _THIS_DIR / "artifacts" / "comparison_cache"
@@ -489,7 +494,10 @@ def plot_poster_offline_v2(bench: Dict[str, Any], out_path: Path) -> None:
 def main() -> None:
     dino_summary = json.loads((_RES_DIR / "dino_v2_ratio025_norm2m_summary.json").read_text(encoding="utf-8"))
     fd_agg = _load_framediff_agg(_CACHE_DIR / "framediff_ratio025_all_logs")
-    bench = json.loads((_RES_DIR / "offline_4scorer_benchmark.json").read_text(encoding="utf-8"))
+    bench_json, _ = resolve_published_benchmark_artifacts(
+        _RES_DIR, "offline_4scorer_benchmark"
+    )
+    bench = json.loads(bench_json.read_text(encoding="utf-8"))
 
     make_setup_and_filmstrip_assets()
     plot_poster_method_v2(_FIG_DIR / "poster_fig_method_v2.png")

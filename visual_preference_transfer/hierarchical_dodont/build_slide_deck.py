@@ -9,9 +9,15 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.util import Inches, Pt
 
+if __package__:
+    from .benchmark_manifest import resolve_published_benchmark_artifacts
+else:
+    from benchmark_manifest import resolve_published_benchmark_artifacts
+
 
 _THIS_DIR = Path(__file__).resolve().parent
-_FIG_DIR = _THIS_DIR / "artifacts" / "oscar_results" / "figures"
+_RES_DIR = _THIS_DIR / "artifacts" / "oscar_results"
+_FIG_DIR = _RES_DIR / "figures"
 _OUT_PPTX = _THIS_DIR / "CS1952A_Visual_Preference_Transfer_Slides.pptx"
 
 # Palette
@@ -509,7 +515,10 @@ def build_deck() -> Path:
     add_header(s6, "Evidence Pillar 1  |  Offline Study (0 Training GPU Hours)", "DINOv2 Outperforms RGB DoDont, CLIP & Motion-Only Scorers", 6)
 
     add_rect(s6, 0.55, 1.24, 12.23, 4.18, C_WHITE, C_BORDER, line_pt=1.0, rounded=True)
-    add_picture_fit(s6, _FIG_DIR / "offline_4scorer_benchmark.png", 0.65, 1.30, 12.03, 4.06)
+    _, benchmark_figure = resolve_published_benchmark_artifacts(
+        _RES_DIR, "offline_4scorer_benchmark"
+    )
+    add_picture_fit(s6, benchmark_figure, 0.65, 1.30, 12.03, 4.06)
 
     # 3 crisp findings cards below
     f_cards = [

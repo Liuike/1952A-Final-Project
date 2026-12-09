@@ -1,0 +1,318 @@
+{
+  "format_version": 1,
+  "gate_mode": "neg_only",
+  "head_sha256": "b26e93ab8c42dfc67df6d73c423619fb23be7aef64ca66091181b7c3f1701a3e",
+  "model_id": "facebook/vjepa2-vitl-fpc64-256",
+  "model_revision": "b3c1679b7c34d3255ef3547f27c7b226aefab26f",
+  "model_sha256": "25466aef85727d16546c6cf8c99f12fcfad9cbca8225d45f23685e2e025b786b",
+  "poolings": {
+    "center_gauss": {
+      "deployment": {
+        "oof": {
+          "motion": {
+            "mean": -0.19420598945184314,
+            "std": 5.394761545495253
+          },
+          "static": {
+            "mean": 0.002477167962244755,
+            "std": 0.04058111989400763
+          }
+        },
+        "selected_C": 0.005,
+        "selection_cv_mean": {
+          "balanced_accuracy": 1.0,
+          "roc_auc": 1.0
+        }
+      },
+      "outer_cv": {
+        "folds": [
+          {
+            "fold": 0,
+            "inner_mean": {
+              "balanced_accuracy": 1.0,
+              "roc_auc": 1.0
+            },
+            "scores": {
+              "full": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "motion": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "static": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              }
+            },
+            "selected_C": 0.005
+          },
+          {
+            "fold": 1,
+            "inner_mean": {
+              "balanced_accuracy": 1.0,
+              "roc_auc": 1.0
+            },
+            "scores": {
+              "full": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "motion": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "static": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              }
+            },
+            "selected_C": 0.005
+          },
+          {
+            "fold": 2,
+            "inner_mean": {
+              "balanced_accuracy": 1.0,
+              "roc_auc": 1.0
+            },
+            "scores": {
+              "full": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "motion": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "static": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              }
+            },
+            "selected_C": 0.005
+          },
+          {
+            "fold": 3,
+            "inner_mean": {
+              "balanced_accuracy": 1.0,
+              "roc_auc": 1.0
+            },
+            "scores": {
+              "full": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "motion": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "static": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              }
+            },
+            "selected_C": 0.005
+          }
+        ],
+        "mean": {
+          "full": {
+            "balanced_accuracy": 1.0,
+            "roc_auc": 1.0
+          },
+          "motion": {
+            "balanced_accuracy": 1.0,
+            "roc_auc": 1.0
+          },
+          "static": {
+            "balanced_accuracy": 1.0,
+            "roc_auc": 1.0
+          }
+        }
+      }
+    },
+    "uniform": {
+      "deployment": {
+        "oof": {
+          "motion": {
+            "mean": -0.1856303349162456,
+            "std": 5.588237045102934
+          },
+          "static": {
+            "mean": 0.002493144715393482,
+            "std": 0.043417619613041615
+          }
+        },
+        "selected_C": 0.005,
+        "selection_cv_mean": {
+          "balanced_accuracy": 1.0,
+          "roc_auc": 1.0
+        }
+      },
+      "outer_cv": {
+        "folds": [
+          {
+            "fold": 0,
+            "inner_mean": {
+              "balanced_accuracy": 1.0,
+              "roc_auc": 1.0
+            },
+            "scores": {
+              "full": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "motion": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "static": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              }
+            },
+            "selected_C": 0.005
+          },
+          {
+            "fold": 1,
+            "inner_mean": {
+              "balanced_accuracy": 1.0,
+              "roc_auc": 1.0
+            },
+            "scores": {
+              "full": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "motion": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "static": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              }
+            },
+            "selected_C": 0.005
+          },
+          {
+            "fold": 2,
+            "inner_mean": {
+              "balanced_accuracy": 1.0,
+              "roc_auc": 1.0
+            },
+            "scores": {
+              "full": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "motion": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "static": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              }
+            },
+            "selected_C": 0.005
+          },
+          {
+            "fold": 3,
+            "inner_mean": {
+              "balanced_accuracy": 1.0,
+              "roc_auc": 1.0
+            },
+            "scores": {
+              "full": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "motion": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              },
+              "static": {
+                "balanced_accuracy": 1.0,
+                "roc_auc": 1.0
+              }
+            },
+            "selected_C": 0.005
+          }
+        ],
+        "mean": {
+          "full": {
+            "balanced_accuracy": 1.0,
+            "roc_auc": 1.0
+          },
+          "motion": {
+            "balanced_accuracy": 1.0,
+            "roc_auc": 1.0
+          },
+          "static": {
+            "balanced_accuracy": 1.0,
+            "roc_auc": 1.0
+          }
+        }
+      }
+    }
+  },
+  "posture_readout": "final-token posture readout (tubelets 6 and 7, bidirectional attention within the causal clip)",
+  "source": {
+    "anchor_stride": 2,
+    "camera_id": "y",
+    "color_jitter_views": 6,
+    "embodiment": "quad_nominal",
+    "fps": 25,
+    "frames_per_episode": 150,
+    "offset_ticks": [
+      38,
+      35,
+      33,
+      30,
+      28,
+      25,
+      23,
+      20,
+      18,
+      15,
+      13,
+      10,
+      8,
+      5,
+      3,
+      0
+    ],
+    "paired_folds": [
+      [
+        "expert_000001.npz",
+        "episode_000001_1000.npz"
+      ],
+      [
+        "expert_000006.npz",
+        "episode_000201_1000.npz"
+      ],
+      [
+        "expert_000013.npz",
+        "episode_000301_1000.npz"
+      ],
+      [
+        "expert_000015.npz",
+        "episode_000501_1000.npz"
+      ]
+    ],
+    "render_size": 128,
+    "sha256": {
+      "episode_000001_1000.npz": "5976657648119327cbc554c6f0a92a2318bd3655e9f3cf3867fd0435ad75b0f8",
+      "episode_000201_1000.npz": "dce39a00cb09e950cc6c9cd5a8839a7232fee52b31f351f9333153fe00e5a81d",
+      "episode_000301_1000.npz": "ed4ca8a5df896d2f9effaebdd4fee0ec92ee8d4fce666e84379d499bf7a9fa3f",
+      "episode_000501_1000.npz": "e439dc0fd7f798234fbf4feaad958860abf7d1f8558f120aff5a81d46e3a6873",
+      "expert_000001.npz": "828a47ec6b3e3de737606e31bd2c52f082239e3f576e1a41ba0de2e44b6ee5e1",
+      "expert_000006.npz": "171e1b9d5eb5ff6c4cbb2bc5d84d319737a1029574a0bdb404420a987553acbb",
+      "expert_000013.npz": "51711a70215484883a09b698e23a52d9d35ad791c2d193f2a5bd3556ff409456",
+      "expert_000015.npz": "0ff4c6b8be62c3c65740e8b4fd8876f2b41488c490d743011e376c3a47a3c24c"
+    },
+    "window_count": 448
+  },
+  "squash_temp": 1.5
+}

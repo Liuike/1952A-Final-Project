@@ -60,6 +60,11 @@ EVAL_PROTOCOL_VERSION = "behavior_transfer_eval_v2"
 DEFAULT_EXPECTED_TARGETS = ("quad_target_long_light", "cheetah")
 DEFAULT_EXPECTED_MODES = ("metra", "dino_additive")
 DEFAULT_EXPECTED_SEEDS = (0, 1, 2)
+DEFAULT_VJEPA_ANCHOR_STRIDE_BY_TARGET = {
+    "quad_target_long_light": 5,
+    "cheetah": 10,
+}
+VJEPA_POOLINGS = ("center_gauss", "uniform")
 DEFAULT_DIM_OPTION = 4
 DEFAULT_NUM_SKILLS = 32
 DEFAULT_SKILL_SEED = 2026
@@ -96,6 +101,41 @@ LOCKED_1M_COMPARISON_CONFIG: Dict[str, Any] = {
     "local_sampler": False,
     "action_repeat": 2,
     "measured_train_transitions": 1000000,
+}
+
+LOCKED_VJEPA_2M_NORM_CONFIG: Dict[str, Any] = {
+    "encoder": 0,
+    "normalizer_type": "preset",
+    "dim_option": 4,
+    "discrete": 0,
+    "unit_length": 1,
+    "max_path_length": 200,
+    "n_epochs": 1250,
+    "traj_batch_size": 8,
+    "trans_minibatch_size": 256,
+    "trans_optimization_epochs": 100,
+    "sac_min_buffer_size": 10000,
+    "sac_max_buffer_size": 1000000,
+    "model_master_dim": 1024,
+    "model_master_num_layers": 2,
+    "common_lr": 1e-4,
+    "alpha": 0.01,
+    "sac_tau": 5e-3,
+    "sac_discount": 0.99,
+    "dual_lam": 30.0,
+    "dual_slack": 1e-3,
+    "dual_dist": "one",
+    "n_epochs_per_eval": 125,
+    "n_epochs_per_log": 10,
+    "n_epochs_per_save": 250,
+    "n_epochs_per_pt_save": 250,
+    "num_random_trajectories": 48,
+    "use_gpu": 1,
+    "n_parallel": 4,
+    "n_thread": 1,
+    "local_sampler": False,
+    "action_repeat": 2,
+    "measured_train_transitions": 2000000,
 }
 
 REQUIRED_FINITE_EVAL_METRICS: Tuple[str, ...] = (
@@ -592,6 +632,12 @@ def _is_finite_float(val: Any) -> bool:
         return False
 
 
+def _parse_strict_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return int(val)
+
+
 def _parse_namespace_args_from_log(run_dir: Path) -> Dict[str, Any]:
     """Parse key=value pairs from dowel's `ARGS: Namespace(...)` line in debug.log."""
     log_path = run_dir / "debug.log"
@@ -627,7 +673,7 @@ def _parse_namespace_args_from_log(run_dir: Path) -> Dict[str, Any]:
     return parsed
 
 
-def _values_match(act_v: Any, exp_v: Any) -> bool:
+def _values_match(act_v: Any, exp_v: Any, *, strict_int: bool = False) -> bool:
     if isinstance(exp_v, bool):
         return isinstance(act_v, bool) and (act_v == exp_v)
     if isinstance(exp_v, float):
@@ -635,7 +681,13 @@ def _values_match(act_v: Any, exp_v: Any) -> bool:
             float(act_v), exp_v, rel_tol=1e-6, abs_tol=1e-12
         )
     if isinstance(exp_v, int):
-        return (not isinstance(act_v, bool)) and _is_finite_float(act_v) and int(act_v) == exp_v
+        if strict_int:
+            return (not isinstance(act_v, bool)) and isinstance(act_v, int) and act_v == exp_v
+        return (
+            (not isinstance(act_v, bool))
+            and _is_finite_float(act_v)
+            and float(act_v) == float(exp_v)
+        )
     return str(act_v) == str(exp_v)
 
 
@@ -643,6 +695,8 @@ def _check_run_training_config(
     run_dir: Path,
     manifest: Dict[str, Any],
     expected_config: Dict[str, Any],
+    *,
+    strict_int: bool = False,
 ) -> List[str]:
     """Validate run_dir against expected_config, rejecting contradictions between ARGS and manifest."""
     log_args = _parse_namespace_args_from_log(run_dir)
@@ -652,16 +706,8 @@ def _check_run_training_config(
         else {}
     )
     top_manifest_fields: Dict[str, Any] = {}
-    for k in (
-        "encoder",
-        "dim_option",
-        "max_path_length",
-        "n_epochs",
-        "traj_batch_size",
-        "measured_train_transitions",
-        "action_repeat",
-    ):
-        if k in manifest and manifest[k] is not None:
+    for k in expected_config.keys():
+        if k in manifest and (strict_int or manifest[k] is not None):
             top_manifest_fields[k] = manifest[k]
 
     mismatches: List[str] = []
@@ -684,14 +730,24 @@ def _check_run_training_config(
         # Reject contradictory values across sources (no silent precedence hiding!)
         first_src, first_val = sources[0]
         for other_src, other_val in sources[1:]:
-            if not _values_match(other_val, first_val if not isinstance(exp_v, float) else float(first_val)):
+            if isinstance(exp_v, float):
+                same = _is_finite_float(first_val) and _values_match(other_val, float(first_val))
+            elif isinstance(exp_v, int) and not isinstance(exp_v, bool) and strict_int:
+                same = (
+                    not isinstance(first_val, bool)
+                    and isinstance(first_val, int)
+                    and _values_match(other_val, first_val, strict_int=True)
+                )
+            else:
+                same = _values_match(other_val, first_val, strict_int=strict_int)
+            if not same:
                 mismatches.append(
                     "contradictory_{}({}={!r}_vs_{}={!r})".format(
                         k, first_src, first_val, other_src, other_val
                     )
                 )
         for src_name, act_v in sources:
-            if not _values_match(act_v, exp_v):
+            if not _values_match(act_v, exp_v, strict_int=strict_int):
                 mismatches.append(
                     "{}[{}]={!r}!=expected_{!r}".format(k, src_name, act_v, exp_v)
                 )
@@ -819,12 +875,23 @@ def summarize_sweep(
     expected_framediff_sha256: Optional[str] = None,
     expected_dino_sha256: Optional[str] = None,
     expected_dino_backbone_sha256: Optional[str] = None,
+    expected_vjepa_head_sha256: Optional[str] = None,
+    expected_vjepa_model_sha256: Optional[str] = None,
+    expected_vjepa_pooling: Optional[str] = None,
+    expected_vjepa_anchor_stride_by_target: Optional[Dict[str, int]] = None,
+    expected_behavior_ratio: Optional[float] = None,
+    expected_behavior_ratio_momentum: Optional[float] = None,
+    expected_behavior_ratio_eps: Optional[float] = None,
+    expected_behavior_ratio_max_lambda: Optional[float] = None,
+    expected_behavior_scaling_mode: Optional[str] = None,
     expected_ready_bundle_sha256: Optional[str] = None,
     local_baseline_targets: Optional[Sequence[str]] = None,
     expected_behavior_lambda: Optional[float] = None,
     expected_transitions: Optional[int] = None,
     expected_training_config: Optional[Dict[str, Any]] = None,
     require_on_disk_final_ckpt: Optional[bool] = None,
+    require_normalize_obs: bool = False,
+    expected_obs_normalizer_sha256_by_embodiment: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Pair vanilla METRA vs guided runs against the predeclared matrix & protocol.
 
@@ -861,6 +928,8 @@ def summarize_sweep(
     pinned_fd_sha: Optional[str] = None
     pinned_dino_sha: Optional[str] = None
     pinned_dino_bb_sha: Optional[str] = None
+    pinned_vjepa_head_sha: Optional[str] = None
+    pinned_vjepa_model_sha: Optional[str] = None
     pinned_rb_sha: Optional[str] = None
     pinned_lambda: Optional[float] = None
     if two_dir_mode and str(guided_mode) == "framediff_additive":
@@ -942,9 +1011,135 @@ def summarize_sweep(
         else:
             pinned_rb_sha = str(expected_ready_bundle_sha256).strip().lower()
 
+    if expected_vjepa_pooling is not None and expected_vjepa_pooling not in VJEPA_POOLINGS:
+        invalid_runs.append(
+            {"run_dir": str(root), "reason": "invalid_expected_vjepa_pooling"}
+        )
+    if expected_vjepa_head_sha256 is not None:
+        if not _is_valid_sha256(expected_vjepa_head_sha256):
+            invalid_runs.append(
+                {"run_dir": str(root), "reason": "malformed_expected_vjepa_head_sha256"}
+            )
+        else:
+            pinned_vjepa_head_sha = str(expected_vjepa_head_sha256).strip().lower()
+    if expected_vjepa_model_sha256 is not None:
+        if not _is_valid_sha256(expected_vjepa_model_sha256):
+            invalid_runs.append(
+                {"run_dir": str(root), "reason": "malformed_expected_vjepa_model_sha256"}
+            )
+        else:
+            pinned_vjepa_model_sha = str(expected_vjepa_model_sha256).strip().lower()
+    if expected_vjepa_anchor_stride_by_target is not None:
+        if not isinstance(expected_vjepa_anchor_stride_by_target, dict):
+            invalid_runs.append(
+                {"run_dir": str(root), "reason": "invalid_expected_vjepa_anchor_stride_map"}
+            )
+            expected_vjepa_anchor_stride_by_target = {}
+        valid_stride_map: Dict[str, int] = {}
+        for stride_target, stride_value in expected_vjepa_anchor_stride_by_target.items():
+            if isinstance(stride_value, bool) or not isinstance(stride_value, int) or stride_value < 1:
+                invalid_runs.append(
+                    {
+                        "run_dir": str(root),
+                        "reason": "invalid_expected_vjepa_anchor_stride",
+                        "target": str(stride_target),
+                    }
+                )
+            else:
+                valid_stride_map[str(stride_target)] = stride_value
+        expected_vjepa_anchor_stride_by_target = valid_stride_map
+    for field, expected_value in (
+        ("expected_behavior_ratio", expected_behavior_ratio),
+        ("expected_behavior_ratio_momentum", expected_behavior_ratio_momentum),
+        ("expected_behavior_ratio_eps", expected_behavior_ratio_eps),
+        ("expected_behavior_ratio_max_lambda", expected_behavior_ratio_max_lambda),
+    ):
+        if expected_value is not None and not _is_finite_float(expected_value):
+            invalid_runs.append({"run_dir": str(root), "reason": "invalid_{}".format(field)})
+    if (
+        _is_finite_float(expected_behavior_ratio)
+        and float(expected_behavior_ratio) <= 0.0
+    ):
+        invalid_runs.append({"run_dir": str(root), "reason": "invalid_expected_behavior_ratio"})
+    if _is_finite_float(expected_behavior_ratio_momentum) and not (
+        1e-6 <= float(expected_behavior_ratio_momentum) <= 1.0
+    ):
+        invalid_runs.append(
+            {"run_dir": str(root), "reason": "invalid_expected_behavior_ratio_momentum"}
+        )
+    if _is_finite_float(expected_behavior_ratio_eps) and float(expected_behavior_ratio_eps) <= 0.0:
+        invalid_runs.append(
+            {"run_dir": str(root), "reason": "invalid_expected_behavior_ratio_eps"}
+        )
+    if (
+        _is_finite_float(expected_behavior_ratio_max_lambda)
+        and float(expected_behavior_ratio_max_lambda) <= 0.0
+    ):
+        invalid_runs.append(
+            {"run_dir": str(root), "reason": "invalid_expected_behavior_ratio_max_lambda"}
+        )
+
     if pinned_lambda is None and expected_behavior_lambda is not None:
         if _is_finite_float(expected_behavior_lambda) and float(expected_behavior_lambda) > 0.0:
             pinned_lambda = float(expected_behavior_lambda)
+
+    pinned_obs_norm_sha_map: Dict[str, str] = {}
+    if require_normalize_obs:
+        if expected_obs_normalizer_sha256_by_embodiment is None:
+            for req_target in expected_targets:
+                pinned_obs_norm_sha_map[str(req_target)] = read_companion_sha256(
+                    default_preset_path(str(req_target), preset_dir=DEFAULT_PRESET_DIR)
+                )
+        elif not isinstance(expected_obs_normalizer_sha256_by_embodiment, dict):
+            invalid_runs.append(
+                {
+                    "run_dir": str(root),
+                    "reason": "invalid_expected_obs_normalizer_sha256_map",
+                }
+            )
+        else:
+            for norm_emb, norm_sha in expected_obs_normalizer_sha256_by_embodiment.items():
+                cleaned_norm_sha = str(norm_sha).strip().lower()
+                if not _is_valid_sha256(cleaned_norm_sha):
+                    invalid_runs.append(
+                        {
+                            "run_dir": str(root),
+                            "reason": "malformed_expected_obs_normalizer_sha256",
+                            "target": str(norm_emb),
+                        }
+                    )
+                else:
+                    pinned_obs_norm_sha_map[str(norm_emb)] = cleaned_norm_sha
+            for req_target in expected_targets:
+                if str(req_target) not in pinned_obs_norm_sha_map:
+                    invalid_runs.append(
+                        {
+                            "run_dir": str(root),
+                            "reason": "missing_expected_obs_normalizer_sha256",
+                            "target": str(req_target),
+                        }
+                    )
+    elif expected_obs_normalizer_sha256_by_embodiment is not None:
+        if not isinstance(expected_obs_normalizer_sha256_by_embodiment, dict):
+            invalid_runs.append(
+                {
+                    "run_dir": str(root),
+                    "reason": "invalid_expected_obs_normalizer_sha256_map",
+                }
+            )
+        else:
+            for norm_emb, norm_sha in expected_obs_normalizer_sha256_by_embodiment.items():
+                cleaned_norm_sha = str(norm_sha).strip().lower()
+                if not _is_valid_sha256(cleaned_norm_sha):
+                    invalid_runs.append(
+                        {
+                            "run_dir": str(root),
+                            "reason": "malformed_expected_obs_normalizer_sha256",
+                            "target": str(norm_emb),
+                        }
+                    )
+                else:
+                    pinned_obs_norm_sha_map[str(norm_emb)] = cleaned_norm_sha
 
     # Each entry: (scan_dir, allowed_modes_or_None, root_kind)
     scan_plan: List[Tuple[Path, Optional[Tuple[str, ...]], str]]
@@ -967,11 +1162,36 @@ def summarize_sweep(
     for scan_dir, allowed_modes, root_kind in scan_plan:
         for manifest_path in sorted(scan_dir.glob("*/run_manifest.json")):
             run_dir = manifest_path.parent
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                invalid_runs.append(
+                    {"run_dir": str(run_dir), "reason": "invalid_manifest:{}".format(exc)}
+                )
+                continue
+            if not isinstance(manifest, dict):
+                invalid_runs.append({"run_dir": str(run_dir), "reason": "manifest_must_be_object"})
+                continue
             mode = str(manifest.get("guidance_mode", ""))
 
             # In two-directory mode, filter strictly by mode BEFORE parsing target/seed or validating
             if allowed_modes is not None and mode not in allowed_modes:
+                continue
+            if (
+                not two_dir_mode
+                and str(guided_mode) == "vjepa_additive"
+                and expected_modes is not None
+                and mode not in exp_modes_tuple
+            ):
+                continue
+
+            # A single V-JEPA pooling summary audits only its selected cohort. Other pooling
+            # cohorts remain available to the 12-run wrapper, which invokes this twice.
+            if (
+                mode == "vjepa_additive"
+                and expected_vjepa_pooling in VJEPA_POOLINGS
+                and manifest.get("vjepa_pooling") != expected_vjepa_pooling
+            ):
                 continue
 
             if "embodiment" not in manifest or "seed" not in manifest:
@@ -980,7 +1200,18 @@ def summarize_sweep(
                 )
                 continue
             target = str(manifest["embodiment"])
-            seed = int(manifest["seed"])
+            raw_seed = manifest["seed"]
+            if mode == "vjepa_additive" and (
+                isinstance(raw_seed, bool) or not isinstance(raw_seed, int)
+            ):
+                invalid_runs.append(
+                    {
+                        "run_dir": str(run_dir),
+                        "reason": "vjepa_seed_must_be_json_integer",
+                    }
+                )
+                continue
+            seed = int(raw_seed)
 
             # Enforce strict root ownership for mixed-source baselines
             if two_dir_mode and local_bl_set and mode == "metra":
@@ -1009,33 +1240,62 @@ def summarize_sweep(
                     {"run_dir": str(run_dir), "key": [target, mode, seed], "reason": "missing_behavior_eval"}
                 )
                 continue
-            ev = json.loads(eval_path.read_text(encoding="utf-8"))
+            try:
+                ev = json.loads(eval_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                invalid_runs.append(
+                    {
+                        "run_dir": str(run_dir),
+                        "key": [target, mode, seed],
+                        "reason": "invalid_behavior_eval:{}".format(exc),
+                    }
+                )
+                continue
+            if not isinstance(ev, dict):
+                invalid_runs.append(
+                    {
+                        "run_dir": str(run_dir),
+                        "key": [target, mode, seed],
+                        "reason": "behavior_eval_must_be_object",
+                    }
+                )
+                continue
             key = (target, mode, seed)
 
             # Verify protocol & final checkpoint digest binding
             reasons = []
             if expected_training_config is not None:
-                reasons.extend(_check_run_training_config(run_dir, manifest, expected_training_config))
+                reasons.extend(
+                    _check_run_training_config(
+                        run_dir,
+                        manifest,
+                        expected_training_config,
+                        strict_int=(mode == "vjepa_additive"),
+                    )
+                )
             if ev.get("protocol_version") != EVAL_PROTOCOL_VERSION:
                 reasons.append("protocol_version_mismatch")
             if ev.get("target_name") != target:
                 reasons.append("target_name_mismatch")
-            if int(ev.get("dim_option", -1)) != int(expected_dim_option):
+            if _parse_strict_int(ev.get("dim_option")) != int(expected_dim_option):
                 reasons.append("eval_dim_option_mismatch")
-            if int(manifest.get("dim_option", -1)) != int(expected_dim_option):
+            if _parse_strict_int(manifest.get("dim_option")) != int(expected_dim_option):
                 reasons.append("manifest_dim_option_mismatch")
-            if int(ev.get("steps", -1)) != int(expected_steps):
+            if _parse_strict_int(ev.get("steps")) != int(expected_steps):
                 reasons.append("steps_mismatch")
-            if int(ev.get("num_skills", -1)) != int(expected_num_skills):
+            if _parse_strict_int(ev.get("num_skills")) != int(expected_num_skills):
                 reasons.append("num_skills_mismatch")
-            if int(ev.get("skill_seed", -1)) != int(expected_skill_seed):
+            if _parse_strict_int(ev.get("skill_seed")) != int(expected_skill_seed):
                 reasons.append("skill_seed_mismatch")
-            if list(ev.get("reset_seeds", [])) != [int(s) for s in expected_reset_seeds]:
+            raw_reset_seeds = ev.get("reset_seeds")
+            if not isinstance(raw_reset_seeds, list) or raw_reset_seeds != [
+                int(s) for s in expected_reset_seeds
+            ]:
                 reasons.append("reset_seeds_mismatch")
-            if int(ev.get("action_repeat", -1)) != int(expected_action_repeat):
+            if _parse_strict_int(ev.get("action_repeat")) != int(expected_action_repeat):
                 reasons.append("action_repeat_mismatch")
-            if two_dir_mode:
-                if int(ev.get("num_rollouts", -1)) != expected_rollout_count:
+            if two_dir_mode or (strict_disk_ckpt and mode == "vjepa_additive"):
+                if _parse_strict_int(ev.get("num_rollouts")) != expected_rollout_count:
                     reasons.append("num_rollouts_mismatch")
                 for mkey in REQUIRED_FINITE_EVAL_METRICS:
                     if not _is_finite_float(ev.get(mkey)):
@@ -1051,7 +1311,10 @@ def summarize_sweep(
 
             if strict_disk_ckpt:
                 final_ckpt = run_dir / "option_policy_final.pt"
-                recorded_final = manifest.get("checkpoint_sha256s", {}).get("option_policy_final.pt")
+                ckpt_map = manifest.get("checkpoint_sha256s")
+                recorded_final = (
+                    ckpt_map.get("option_policy_final.pt") if isinstance(ckpt_map, dict) else None
+                )
                 if not final_ckpt.is_file():
                     reasons.append("missing_option_policy_final.pt")
                 elif not _is_valid_sha256(recorded_final):
@@ -1062,11 +1325,25 @@ def summarize_sweep(
                         reasons.append("on_disk_final_checkpoint_sha256_mismatch")
 
             if expected_transitions is not None:
-                if int(manifest.get("measured_train_transitions", -1)) != int(expected_transitions):
+                if _parse_strict_int(manifest.get("measured_train_transitions")) != int(expected_transitions):
                     reasons.append("measured_train_transitions_mismatch")
 
+            if require_normalize_obs:
+                if manifest.get("normalize_obs") is not True or ev.get("normalize_obs") is not True:
+                    reasons.append("normalize_obs_not_enabled")
+                if manifest.get("normalizer_type") != "preset":
+                    reasons.append("normalizer_type_mismatch")
+                m_norm_sha = str(manifest.get("obs_normalizer_sha256", "")).strip().lower()
+                ev_norm_sha = str(ev.get("obs_normalizer_sha256", "")).strip().lower()
+                if not _is_valid_sha256(m_norm_sha):
+                    reasons.append("missing_obs_normalizer_sha256")
+                elif ev_norm_sha != m_norm_sha:
+                    reasons.append("obs_normalizer_sha256_mismatch")
+                elif target in pinned_obs_norm_sha_map and m_norm_sha != pinned_obs_norm_sha_map[target]:
+                    reasons.append("obs_normalizer_sha256_not_pinned_expected")
+
             if mode == "framediff_additive":
-                if not bool(manifest.get("digest_pinned", False)):
+                if manifest.get("digest_pinned") is not True:
                     reasons.append("framediff_digest_not_pinned")
                 m_fd_sha = str(manifest.get("framediff_scorer_sha256", "")).strip().lower()
                 if not _is_valid_sha256(m_fd_sha):
@@ -1110,6 +1387,140 @@ def summarize_sweep(
                         )
                     except DinoScorerIntegrityError as exc:
                         reasons.append("execution_env_invalid:{}".format(exc))
+            elif mode == "vjepa_additive":
+                if manifest.get("digest_pinned") is not True:
+                    reasons.append("vjepa_digest_not_pinned")
+
+                req_scaling_mode = (
+                    expected_behavior_scaling_mode
+                    if expected_behavior_scaling_mode is not None
+                    else ("ratio_ema_std" if expected_behavior_ratio is not None else None)
+                )
+                if req_scaling_mode is not None and manifest.get("behavior_scaling_mode") != req_scaling_mode:
+                    reasons.append("behavior_scaling_mode_mismatch")
+                req_vjepa_lambda = (
+                    expected_behavior_lambda
+                    if expected_behavior_lambda is not None
+                    else (0.0 if req_scaling_mode == "ratio_ema_std" else None)
+                )
+                if req_vjepa_lambda is not None:
+                    m_vjepa_lam = manifest.get("behavior_lambda")
+                    if not _is_finite_float(m_vjepa_lam) or not math.isclose(
+                        float(m_vjepa_lam),
+                        float(req_vjepa_lambda),
+                        rel_tol=1e-6,
+                        abs_tol=1e-12,
+                    ):
+                        reasons.append("behavior_lambda_mismatch")
+
+                m_vjepa_head_sha = str(manifest.get("vjepa_head_sha256", "")).strip().lower()
+                if not _is_valid_sha256(m_vjepa_head_sha):
+                    reasons.append("missing_manifest_vjepa_head_sha256")
+                elif pinned_vjepa_head_sha is None:
+                    pinned_vjepa_head_sha = m_vjepa_head_sha
+                elif m_vjepa_head_sha != pinned_vjepa_head_sha:
+                    reasons.append("vjepa_head_sha256_mismatch")
+
+                m_vjepa_model_sha = str(manifest.get("vjepa_model_sha256", "")).strip().lower()
+                if not _is_valid_sha256(m_vjepa_model_sha):
+                    reasons.append("missing_manifest_vjepa_model_sha256")
+                elif pinned_vjepa_model_sha is None:
+                    pinned_vjepa_model_sha = m_vjepa_model_sha
+                elif m_vjepa_model_sha != pinned_vjepa_model_sha:
+                    reasons.append("vjepa_model_sha256_mismatch")
+
+                pooling = manifest.get("vjepa_pooling")
+                if pooling not in VJEPA_POOLINGS:
+                    reasons.append("invalid_manifest_vjepa_pooling")
+                elif expected_vjepa_pooling is not None and pooling != expected_vjepa_pooling:
+                    reasons.append("vjepa_pooling_mismatch")
+                if manifest.get("preference_source") != "vjepa2_{}_quad_nominal_8clips".format(pooling):
+                    reasons.append("vjepa_preference_source_mismatch")
+
+                stride = manifest.get("vjepa_anchor_stride")
+                if isinstance(stride, bool) or not isinstance(stride, int) or stride < 1:
+                    reasons.append("invalid_manifest_vjepa_anchor_stride")
+                    expected_stride = None
+                else:
+                    expected_stride = stride
+                    if expected_vjepa_anchor_stride_by_target is not None:
+                        target_stride = expected_vjepa_anchor_stride_by_target.get(target)
+                    else:
+                        target_stride = None
+                    if target_stride is not None and stride != int(target_stride):
+                        reasons.append("vjepa_anchor_stride_mismatch")
+
+                top_batch_size = manifest.get("vjepa_batch_size")
+                if isinstance(top_batch_size, bool) or not isinstance(top_batch_size, int) or top_batch_size < 1:
+                    reasons.append("invalid_manifest_vjepa_batch_size")
+                internal_batch_size = manifest.get("vjepa_internal_batch_size")
+                if (
+                    isinstance(internal_batch_size, bool)
+                    or not isinstance(internal_batch_size, int)
+                    or internal_batch_size < 1
+                ):
+                    reasons.append("invalid_manifest_vjepa_internal_batch_size")
+                checkpoint_path = manifest.get("vjepa_checkpoint_path")
+                if not isinstance(checkpoint_path, str) or not checkpoint_path.strip():
+                    reasons.append("missing_manifest_vjepa_checkpoint_path")
+                if manifest.get("replay_has_rgb") is not False:
+                    reasons.append("manifest_replay_has_rgb")
+
+                measured_clips = manifest.get("measured_vjepa_anchor_clips")
+                if (
+                    isinstance(measured_clips, bool)
+                    or not isinstance(measured_clips, int)
+                    or measured_clips < 0
+                ):
+                    reasons.append("invalid_measured_vjepa_anchor_clips")
+
+                for field, expected_value, reason in (
+                    ("behavior_ratio", expected_behavior_ratio, "behavior_ratio_mismatch"),
+                    (
+                        "behavior_ratio_momentum",
+                        expected_behavior_ratio_momentum,
+                        "behavior_ratio_momentum_mismatch",
+                    ),
+                    ("behavior_ratio_eps", expected_behavior_ratio_eps, "behavior_ratio_eps_mismatch"),
+                    (
+                        "behavior_ratio_max_lambda",
+                        expected_behavior_ratio_max_lambda,
+                        "behavior_ratio_max_lambda_mismatch",
+                    ),
+                ):
+                    if _is_finite_float(expected_value):
+                        manifest_value = manifest.get(field)
+                        if not _is_finite_float(manifest_value) or not math.isclose(
+                            float(manifest_value),
+                            float(expected_value),
+                            rel_tol=1e-6,
+                            abs_tol=1e-12,
+                        ):
+                            reasons.append(reason)
+
+                try:
+                    from hierarchical_dodont.vjepa_scorer import (
+                        VJEPAScorerIntegrityError,
+                        validate_vjepa_execution_env,
+                    )
+
+                    validate_vjepa_execution_env(
+                        manifest.get("execution_env"),
+                        expected_vjepa_batch_size=(
+                            top_batch_size
+                            if isinstance(top_batch_size, int)
+                            and not isinstance(top_batch_size, bool)
+                            and top_batch_size >= 1
+                            else None
+                        ),
+                        expected_vjepa_pooling=(
+                            pooling if pooling in VJEPA_POOLINGS else None
+                        ),
+                        expected_vjepa_anchor_stride=expected_stride,
+                        label="vjepa_run",
+                    )
+                except (VJEPAScorerIntegrityError, ValueError, TypeError) as exc:
+                    reasons.append("execution_env_invalid:{}".format(exc))
             elif two_dir_mode and root_kind == "guided" and mode == "metra":
                 # New local baselines in the Stage 3 DINO sweep must also satisfy the execution contract
                 try:
@@ -1195,6 +1606,28 @@ def summarize_sweep(
                 and n_pos >= min_pos_needed
                 and spread_ok
             )
+        elif str(guided_mode) == "vjepa_additive" and "metra" not in exp_modes:
+            guided_rows = [
+                by_key[(target, str(guided_mode), sd)]["eval"]
+                for sd in exp_seeds
+                if (target, str(guided_mode), sd) in by_key
+            ]
+            metra_primary_mean = None
+            guided_primary_mean = (
+                float(np.mean([ev["primary_locomotion_mean"] for ev in guided_rows]))
+                if guided_rows
+                else None
+            )
+            delta_primary_mean = None
+            n_pos = 0
+            metra_spread_mean = None
+            guided_spread_mean = (
+                float(np.mean([ev["endpoint_spread_median"] for ev in guided_rows]))
+                if guided_rows
+                else None
+            )
+            spread_retention = None
+            target_pass = False
         else:
             metra_primary_mean = float("nan")
             guided_primary_mean = float("nan")
@@ -1242,9 +1675,314 @@ def summarize_sweep(
         result["expected_dino_sha256"] = pinned_dino_sha
     if pinned_dino_bb_sha is not None:
         result["expected_dino_backbone_sha256"] = pinned_dino_bb_sha
+    if pinned_vjepa_head_sha is not None:
+        result["expected_vjepa_head_sha256"] = pinned_vjepa_head_sha
+    if pinned_vjepa_model_sha is not None:
+        result["expected_vjepa_model_sha256"] = pinned_vjepa_model_sha
+    if expected_vjepa_pooling is not None:
+        result["expected_vjepa_pooling"] = expected_vjepa_pooling
     if pinned_rb_sha is not None:
         result["expected_ready_bundle_sha256"] = pinned_rb_sha
     return result
+
+
+def summarize_vjepa_12run_sweep(
+    exp_group_dir: Path,
+    *,
+    expected_vjepa_head_sha256: Optional[str] = None,
+    expected_vjepa_model_sha256: Optional[str] = None,
+    expected_vjepa_anchor_stride_by_target: Optional[Dict[str, int]] = None,
+    expected_behavior_scaling_mode: str = "ratio_ema_std",
+    expected_behavior_lambda: float = 0.0,
+    expected_behavior_ratio: Optional[float] = 0.25,
+    expected_behavior_ratio_momentum: Optional[float] = 0.005,
+    expected_behavior_ratio_eps: Optional[float] = 1e-4,
+    expected_behavior_ratio_max_lambda: Optional[float] = 10.0,
+    expected_steps: int = DEFAULT_STEPS,
+    expected_num_skills: int = DEFAULT_NUM_SKILLS,
+    expected_skill_seed: int = DEFAULT_SKILL_SEED,
+    expected_reset_seeds: Sequence[int] = DEFAULT_RESET_SEEDS,
+    expected_action_repeat: int = DEFAULT_ACTION_REPEAT,
+    expected_transitions: Optional[int] = 2000000,
+    expected_training_config: Optional[Dict[str, Any]] = None,
+    require_normalize_obs: bool = True,
+    expected_obs_normalizer_sha256_by_embodiment: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Audit all target, pooling, and seed cells in the pinned 12-run normalized 2M V-JEPA sweep."""
+    root = Path(exp_group_dir)
+    if not root.is_dir():
+        raise FileNotFoundError("Experiment group directory not found: {}".format(root))
+
+    targets = DEFAULT_EXPECTED_TARGETS
+    seeds = DEFAULT_EXPECTED_SEEDS
+    resolved_training_config = dict(
+        LOCKED_VJEPA_2M_NORM_CONFIG
+        if expected_training_config is None
+        else expected_training_config
+    )
+    if expected_transitions is not None and "measured_train_transitions" not in resolved_training_config:
+        resolved_training_config["measured_train_transitions"] = int(expected_transitions)
+
+    pinned_obs_norm_sha_map: Dict[str, str] = {}
+    if require_normalize_obs:
+        if expected_obs_normalizer_sha256_by_embodiment is None:
+            for req_target in targets:
+                pinned_obs_norm_sha_map[req_target] = read_companion_sha256(
+                    default_preset_path(req_target, preset_dir=DEFAULT_PRESET_DIR)
+                )
+        else:
+            for k, v in expected_obs_normalizer_sha256_by_embodiment.items():
+                cleaned = str(v).strip().lower()
+                if not _is_valid_sha256(cleaned):
+                    raise ValueError(
+                        "Invalid expected obs_normalizer SHA-256 for {!r}: {!r}".format(k, v)
+                    )
+                pinned_obs_norm_sha_map[str(k)] = cleaned
+            missing_norm_pins = [t for t in targets if t not in pinned_obs_norm_sha_map]
+            if missing_norm_pins:
+                raise ValueError(
+                    "expected_obs_normalizer_sha256_by_embodiment missing required targets: {}".format(
+                        missing_norm_pins
+                    )
+                )
+    elif expected_obs_normalizer_sha256_by_embodiment is not None:
+        for k, v in expected_obs_normalizer_sha256_by_embodiment.items():
+            cleaned = str(v).strip().lower()
+            if not _is_valid_sha256(cleaned):
+                raise ValueError(
+                    "Invalid expected obs_normalizer SHA-256 for {!r}: {!r}".format(k, v)
+                )
+            pinned_obs_norm_sha_map[str(k)] = cleaned
+    stride_by_target = dict(
+        DEFAULT_VJEPA_ANCHOR_STRIDE_BY_TARGET
+        if expected_vjepa_anchor_stride_by_target is None
+        else expected_vjepa_anchor_stride_by_target
+    )
+    if any(
+        target not in stride_by_target
+        or isinstance(stride_by_target[target], bool)
+        or not isinstance(stride_by_target[target], int)
+        or stride_by_target[target] < 1
+        for target in targets
+    ):
+        raise ValueError("expected_vjepa_anchor_stride_by_target must provide positive integer strides for both targets")
+    observed: Dict[Tuple[str, str, int], int] = {}
+    duplicate_cells: List[str] = []
+    invalid_runs: List[Dict[str, Any]] = []
+    pinned_config: Dict[str, Any] = {}
+    consistent_fields = (
+        "vjepa_head_sha256",
+        "vjepa_model_sha256",
+        "behavior_ratio",
+        "behavior_ratio_momentum",
+        "behavior_ratio_eps",
+        "behavior_ratio_max_lambda",
+    )
+
+    for manifest_path in sorted(root.glob("*/run_manifest.json")):
+        run_dir = manifest_path.parent
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            invalid_runs.append({"run_dir": str(run_dir), "reason": "invalid_manifest:{}".format(exc)})
+            continue
+        if not isinstance(manifest, dict):
+            invalid_runs.append({"run_dir": str(run_dir), "reason": "manifest_must_be_object"})
+            continue
+        if str(manifest.get("guidance_mode", "")) != "vjepa_additive":
+            continue
+
+        try:
+            target = str(manifest["embodiment"])
+            raw_seed = manifest["seed"]
+            if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+                raise ValueError("seed must be a JSON integer")
+            seed = raw_seed
+        except (KeyError, TypeError, ValueError):
+            invalid_runs.append({"run_dir": str(run_dir), "reason": "missing_embodiment_or_seed"})
+            continue
+        pooling = manifest.get("vjepa_pooling")
+        if target not in targets:
+            invalid_runs.append(
+                {"run_dir": str(run_dir), "reason": "unexpected_vjepa_target", "target": target}
+            )
+        if pooling not in VJEPA_POOLINGS:
+            invalid_runs.append(
+                {"run_dir": str(run_dir), "reason": "invalid_vjepa_pooling", "pooling": pooling}
+            )
+        if seed not in seeds:
+            invalid_runs.append(
+                {"run_dir": str(run_dir), "reason": "unexpected_vjepa_seed", "seed": seed}
+            )
+        if target in targets and pooling in VJEPA_POOLINGS and seed in seeds:
+            cell = (target, str(pooling), seed)
+            observed[cell] = observed.get(cell, 0) + 1
+            if observed[cell] == 2:
+                duplicate_cells.append("{}:{}:{}".format(target, pooling, seed))
+
+        for field in consistent_fields:
+            if field not in manifest:
+                invalid_runs.append(
+                    {"run_dir": str(run_dir), "reason": "missing_manifest_{}".format(field)}
+                )
+                continue
+            value = manifest[field]
+            if field.endswith("sha256"):
+                if not _is_valid_sha256(value):
+                    invalid_runs.append(
+                        {"run_dir": str(run_dir), "reason": "invalid_manifest_{}".format(field)}
+                    )
+                    continue
+                value = str(value).strip().lower()
+            elif value is not None:
+                if not _is_finite_float(value):
+                    invalid_runs.append(
+                        {"run_dir": str(run_dir), "reason": "invalid_manifest_{}".format(field)}
+                    )
+                    continue
+                value = float(value)
+            if field not in pinned_config:
+                pinned_config[field] = value
+            elif isinstance(value, float) and isinstance(pinned_config[field], float):
+                if not math.isclose(value, pinned_config[field], rel_tol=1e-6, abs_tol=1e-12):
+                    invalid_runs.append(
+                        {"run_dir": str(run_dir), "reason": "inconsistent_{}".format(field)}
+                    )
+            elif value != pinned_config[field]:
+                invalid_runs.append(
+                    {"run_dir": str(run_dir), "reason": "inconsistent_{}".format(field)}
+                )
+
+        if manifest.get("digest_pinned") is not True:
+            invalid_runs.append({"run_dir": str(run_dir), "reason": "vjepa_digest_not_pinned"})
+        if manifest.get("behavior_scaling_mode") != expected_behavior_scaling_mode:
+            invalid_runs.append(
+                {"run_dir": str(run_dir), "reason": "behavior_scaling_mode_mismatch"}
+            )
+        m_lam = manifest.get("behavior_lambda")
+        if not _is_finite_float(m_lam) or not math.isclose(
+            float(m_lam),
+            float(expected_behavior_lambda),
+            rel_tol=1e-6,
+            abs_tol=1e-12,
+        ):
+            invalid_runs.append({"run_dir": str(run_dir), "reason": "behavior_lambda_mismatch"})
+
+        measured_clips = manifest.get("measured_vjepa_anchor_clips")
+        if isinstance(measured_clips, bool) or not isinstance(measured_clips, int) or measured_clips <= 0:
+            invalid_runs.append(
+                {"run_dir": str(run_dir), "reason": "measured_vjepa_anchor_clips_must_be_positive"}
+            )
+        ratio = manifest.get("behavior_ratio")
+        if ratio is not None and (not _is_finite_float(ratio) or float(ratio) <= 0.0):
+            invalid_runs.append({"run_dir": str(run_dir), "reason": "invalid_behavior_ratio"})
+        momentum = manifest.get("behavior_ratio_momentum")
+        if not _is_finite_float(momentum) or not 1e-6 <= float(momentum) <= 1.0:
+            invalid_runs.append(
+                {"run_dir": str(run_dir), "reason": "invalid_behavior_ratio_momentum"}
+            )
+        eps = manifest.get("behavior_ratio_eps")
+        if not _is_finite_float(eps) or float(eps) <= 0.0:
+            invalid_runs.append({"run_dir": str(run_dir), "reason": "invalid_behavior_ratio_eps"})
+        max_lambda = manifest.get("behavior_ratio_max_lambda")
+        if not _is_finite_float(max_lambda) or float(max_lambda) <= 0.0:
+            invalid_runs.append(
+                {"run_dir": str(run_dir), "reason": "invalid_behavior_ratio_max_lambda"}
+            )
+        ratio_updates = manifest.get("behavior_ratio_updates")
+        if ratio is not None and (
+            isinstance(ratio_updates, bool)
+            or not isinstance(ratio_updates, int)
+            or ratio_updates <= 0
+        ):
+            invalid_runs.append(
+                {"run_dir": str(run_dir), "reason": "behavior_ratio_updates_must_be_positive"}
+            )
+
+    missing_cells = [
+        "{}:{}:{}".format(target, pooling, seed)
+        for target in targets
+        for pooling in VJEPA_POOLINGS
+        for seed in seeds
+        if observed.get((target, pooling, seed), 0) == 0
+    ]
+    for cell, count in observed.items():
+        if count > 1 and "{}:{}:{}".format(*cell) not in duplicate_cells:
+            duplicate_cells.append("{}:{}:{}".format(*cell))
+
+    pooling_summaries: Dict[str, Any] = {}
+    for pooling in VJEPA_POOLINGS:
+        pooling_summaries[pooling] = summarize_sweep(
+            root,
+            guided_mode="vjepa_additive",
+            expected_modes=("vjepa_additive",),
+            expected_targets=targets,
+            expected_seeds=seeds,
+            expected_steps=expected_steps,
+            expected_num_skills=expected_num_skills,
+            expected_skill_seed=expected_skill_seed,
+            expected_reset_seeds=expected_reset_seeds,
+            expected_action_repeat=expected_action_repeat,
+            expected_transitions=expected_transitions,
+            expected_training_config=resolved_training_config,
+            expected_vjepa_head_sha256=expected_vjepa_head_sha256,
+            expected_vjepa_model_sha256=expected_vjepa_model_sha256,
+            expected_vjepa_pooling=pooling,
+            expected_vjepa_anchor_stride_by_target=stride_by_target,
+            expected_behavior_scaling_mode=expected_behavior_scaling_mode,
+            expected_behavior_lambda=expected_behavior_lambda,
+            expected_behavior_ratio=expected_behavior_ratio,
+            expected_behavior_ratio_momentum=expected_behavior_ratio_momentum,
+            expected_behavior_ratio_eps=expected_behavior_ratio_eps,
+            expected_behavior_ratio_max_lambda=expected_behavior_ratio_max_lambda,
+            require_on_disk_final_ckpt=True,
+            require_normalize_obs=require_normalize_obs,
+            expected_obs_normalizer_sha256_by_embodiment=(
+                pinned_obs_norm_sha_map if pinned_obs_norm_sha_map else None
+            ),
+        )
+
+    for pooling, summary in pooling_summaries.items():
+        for invalid in summary["invalid_runs"]:
+            invalid_runs.append(dict(invalid, pooling_audit=pooling))
+
+    head_sha = pooling_summaries["center_gauss"].get("expected_vjepa_head_sha256")
+    model_sha = pooling_summaries["center_gauss"].get("expected_vjepa_model_sha256")
+    uniform_head_sha = pooling_summaries["uniform"].get("expected_vjepa_head_sha256")
+    uniform_model_sha = pooling_summaries["uniform"].get("expected_vjepa_model_sha256")
+    if head_sha is not None and uniform_head_sha is not None and head_sha != uniform_head_sha:
+        invalid_runs.append({"run_dir": str(root), "reason": "cross_pooling_vjepa_head_sha256_mismatch"})
+    if model_sha is not None and uniform_model_sha is not None and model_sha != uniform_model_sha:
+        invalid_runs.append({"run_dir": str(root), "reason": "cross_pooling_vjepa_model_sha256_mismatch"})
+
+    matrix_complete = bool(
+        not missing_cells
+        and not duplicate_cells
+        and not invalid_runs
+        and all(summary["matrix_complete"] for summary in pooling_summaries.values())
+    )
+    return {
+        "protocol_version": EVAL_PROTOCOL_VERSION,
+        "exp_group_dir": str(root),
+        "guided_mode": "vjepa_additive",
+        "expected_targets": list(targets),
+        "expected_poolings": list(VJEPA_POOLINGS),
+        "expected_seeds": list(seeds),
+        "matrix_complete": matrix_complete,
+        "missing_cells": missing_cells,
+        "duplicate_cells": duplicate_cells,
+        "invalid_runs": invalid_runs,
+        "vjepa_head_sha256": head_sha,
+        "vjepa_model_sha256": model_sha,
+        "expected_obs_normalizer_sha256_by_embodiment": dict(pinned_obs_norm_sha_map),
+        "behavior_ratio_config": {
+            "behavior_ratio": pinned_config.get("behavior_ratio"),
+            "behavior_ratio_momentum": pinned_config.get("behavior_ratio_momentum"),
+            "behavior_ratio_eps": pinned_config.get("behavior_ratio_eps"),
+            "behavior_ratio_max_lambda": pinned_config.get("behavior_ratio_max_lambda"),
+        },
+        "pooling_summaries": pooling_summaries,
+    }
 
 
 def summarize_metra_baseline_sweep(

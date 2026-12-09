@@ -1,4 +1,4 @@
-"""Offline 4-scorer discrimination & color-invariance benchmark (zero training GPU hours).
+"""Offline visual-scorer discrimination & color-invariance benchmark (zero training GPU hours).
 
 Compares frozen visual reward scorers all fitted strictly on the 8 pinned `quad_nominal` clips:
   1. FrameDiff CNN (bundle_66352eb52b3c, grayscale 3-ch temporal difference)
@@ -6,22 +6,32 @@ Compares frozen visual reward scorers all fitted strictly on the 8 pinned `quad_
   3. CLIP ViT-B/32 8-clip visual prototype (raw & 6-view color-jittered, SHA-256 pinned)
   4. DINOv2 v1 (full, static-only u_st, motion-only u_mo)
   5. DINOv2 v2 (full, static-only u_st, motion-only u_mo)
+  6. Optional V-JEPA 2 (center/uniform pooling, full/static/motion heads)
 
 Evaluates:
   (A) Rollout-grouped discrimination on unseen `quad_target_long_light` across three steady-state
       regimes: Upright Walk (16 rollouts), Upright Idle (16 rollouts), Upside-Down Tumble (16 rollouts).
   (B) Controlled torso-recolor invariance on identical physical state trajectories (tan vs. red torso).
   (C) Cross-embodiment `cheetah` upright vs. flipped discrimination at matched moving speed.
+
+With --include_vjepa, all scorers use the same 13 quadruped anchors and strict B3
+speed-matched cheetah anchors; the expensive legacy full-crop report is reused by default.
 """
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import time
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+import uuid
 
 if os.name == "nt":
     os.environ.setdefault("MUJOCO_GL", "glfw")
@@ -45,6 +55,9 @@ from torch import nn  # noqa: E402
 from torch.nn import functional as F  # noqa: E402
 
 from hierarchical_dodont.behavior_reward import extract_torso_snapshot  # noqa: E402
+from hierarchical_dodont.benchmark_manifest import (  # noqa: E402
+    resolve_published_benchmark_artifacts,
+)
 from hierarchical_dodont.dino_scorer import (  # noqa: E402
     DINO_VITS14_EXPECTED_SHA256,
     _generate_color_jitter_views,
@@ -72,9 +85,180 @@ CLIP_VIT_B32_SHA256 = "40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58e
 DINO_V1_SHA256 = "569553fa8d7afad534cb65c6363ac57c2628e2b797470c23d838b3f628159519"
 DINO_V2_SHA256 = "3e39beec75c3e962728f40676c504879129667f076e48ea3f62ec95a6736a0df"
 FRAMEDIFF_SHA256 = "66352eb52b3c2b5b8d2a4bda78694ecb2b674cca83b5f4c1e53fcde9ee7f599a"
+CLIP_PROTOTYPES_EXPECTED_SHA256 = "c84b18f86d4c60a8589a4446de959c03b6989f11f75650a0847a3539a582df84"
 
 CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
 CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+QUAD_MATCHED_ANCHORS = tuple(range(38, 99, 5))
+VJEPA_HEAD_SHA256 = "b26e93ab8c42dfc67df6d73c423619fb23be7aef64ca66091181b7c3f1701a3e"
+
+
+def load_verified_clip_prototypes(
+    proto_cache: Path,
+    expected_sha256: Optional[str] = CLIP_PROTOTYPES_EXPECTED_SHA256,
+) -> Tuple[Dict[str, Tuple[np.ndarray, np.ndarray]], str]:
+    """Load and validate the four pinned CLIP prototype arrays from an NPZ archive."""
+    payload = proto_cache.read_bytes()
+    actual_sha256 = sha256(payload).hexdigest()
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
+        raise ValueError(
+            "CLIP prototype SHA-256 mismatch: {} != {}".format(actual_sha256, expected_sha256)
+        )
+
+    with np.load(io.BytesIO(payload), allow_pickle=False) as archive:
+        names = ("raw_do", "raw_dont", "jit_do", "jit_dont")
+        arrays: Dict[str, np.ndarray] = {}
+        shape: Optional[Tuple[int, ...]] = None
+        for name in names:
+            if name not in archive:
+                raise ValueError("CLIP prototype archive is missing {!r}".format(name))
+            value = np.asarray(archive[name])
+            if (value.ndim != 1 or value.size == 0
+                    or not np.issubdtype(value.dtype, np.floating)
+                    or not np.isfinite(value).all()):
+                raise ValueError(
+                    "CLIP prototype {!r} must be a non-empty finite one-dimensional float array".format(name)
+                )
+            if shape is None:
+                shape = value.shape
+            elif value.shape != shape:
+                raise ValueError("CLIP prototype arrays must have matching non-empty shapes")
+            arrays[name] = value.astype(np.float32, copy=False)
+
+    clip_protos = {
+        "clip_raw": (arrays["raw_do"], arrays["raw_dont"]),
+        "clip_jitter6": (arrays["jit_do"], arrays["jit_dont"]),
+    }
+    return clip_protos, actual_sha256
+
+
+@contextmanager
+def _exclusive_output_lock(out_dir: Path, report_stem: str) -> Iterator[None]:
+    """Hold an exclusive lock for one report stem in one output directory."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = out_dir / ".{}.lock".format(report_stem)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except FileExistsError as exc:
+        raise RuntimeError(
+            "another benchmark run already holds output lock {}".format(lock_path)
+        ) from exc
+
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as lock_file:
+            lock_file.write(json.dumps({
+                "pid": os.getpid(),
+                "host": socket.gethostname(),
+                "timestamp": time.time(),
+            }, sort_keys=True) + "\n")
+            lock_file.flush()
+        yield
+    finally:
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _publish_report_and_figure(
+    report: Dict[str, Any],
+    out_dir: Path,
+    report_stem: str,
+    plot_fn: Any,
+) -> Tuple[Path, Path, Path]:
+    """Publish an immutable versioned bundle through one atomic manifest replace."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    run_id = "{}_{}".format(os.getpid(), uuid.uuid4().hex)
+    bundle_dir = out_dir / "runs" / "{}_{}".format(report_stem, run_id)
+    bundle_json = bundle_dir / "{}.json".format(report_stem)
+    bundle_fig = bundle_dir / "figures" / "{}.png".format(report_stem)
+    manifest_path = out_dir / "{}.manifest.json".format(report_stem)
+    staged_manifest = out_dir / ".{}.manifest.json.{}.staged".format(report_stem, run_id)
+    preserve_bundle = False
+    bundle_created = False
+
+    try:
+        bundle_dir.parent.mkdir(parents=True, exist_ok=True)
+        bundle_dir.mkdir(exist_ok=False)
+        bundle_created = True
+        bundle_fig.parent.mkdir()
+        with open(str(bundle_json), "wb") as report_file:
+            report_file.write((json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        plot_fn(report, bundle_fig)
+
+        json_sha256 = sha256(bundle_json.read_bytes()).hexdigest()
+        fig_sha256 = sha256(bundle_fig.read_bytes()).hexdigest()
+        manifest = {
+            "bundle_dir": bundle_dir.relative_to(out_dir).as_posix(),
+            "json": bundle_json.relative_to(out_dir).as_posix(),
+            "figure": bundle_fig.relative_to(out_dir).as_posix(),
+            "json_sha256": json_sha256,
+            "figure_sha256": fig_sha256,
+        }
+        with open(str(staged_manifest), "wb") as staged_file:
+            staged_file.write((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+        # Once installation is attempted, keep the complete bundle even if an
+        # exception is raised immediately after the atomic replace succeeds.
+        preserve_bundle = True
+        os.replace(str(staged_manifest), str(manifest_path))
+    finally:
+        try:
+            staged_manifest.unlink()
+        except FileNotFoundError:
+            pass
+        if bundle_created and not preserve_bundle:
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+
+    return manifest_path, bundle_json, bundle_fig
+
+
+def _quad_matched_anchor_grid() -> np.ndarray:
+    """Return the frozen 13-anchor grid within a 101-frame steady-state crop."""
+    anchors = np.asarray(QUAD_MATCHED_ANCHORS, dtype=np.int64)
+    if anchors.shape != (13,) or anchors[0] != 38 or anchors[-1] != 98:
+        raise RuntimeError("quadruped matched-anchor grid changed unexpectedly")
+    return anchors
+
+
+def _greedy_match_speed_candidates(
+    upright: Sequence[Dict[str, Any]],
+    flipped: Sequence[Dict[str, Any]],
+    *,
+    tolerance_mps: float = 0.25,
+    max_pairs: int = 200,
+) -> Tuple[List[Tuple[Dict[str, Any], Dict[str, Any]]], Optional[Tuple[float, float]]]:
+    """Greedily pair distinct anchors by nearest speed within shared speed support."""
+    if not upright or not flipped:
+        return [], None
+
+    def _key(candidate: Dict[str, Any]) -> Tuple[float, str, int]:
+        return (float(candidate["speed_mps"]), str(candidate["rollout_id"]), int(candidate["t"]))
+
+    upright_sorted = sorted(upright, key=_key)
+    flipped_sorted = sorted(flipped, key=_key)
+    support_low = max(_key(upright_sorted[0])[0], _key(flipped_sorted[0])[0])
+    support_high = min(_key(upright_sorted[-1])[0], _key(flipped_sorted[-1])[0])
+    if support_low > support_high:
+        return [], None
+    upright_sorted = [c for c in upright_sorted if support_low <= _key(c)[0] <= support_high]
+    flipped_sorted = [c for c in flipped_sorted if support_low <= _key(c)[0] <= support_high]
+
+    available = list(flipped_sorted)
+    matches: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    for up in upright_sorted:
+        if not available or len(matches) >= max_pairs:
+            break
+        nearest_index = min(
+            range(len(available)),
+            key=lambda i: (abs(float(up["speed_mps"]) - float(available[i]["speed_mps"])), _key(available[i])),
+        )
+        down = available[nearest_index]
+        if abs(float(up["speed_mps"]) - float(down["speed_mps"])) <= tolerance_mps:
+            matches.append((up, down))
+            available.pop(nearest_index)
+    return matches, (float(support_low), float(support_high))
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +428,7 @@ def _capture_policy_rollout(
     steps: int = DEFAULT_STEPS,
     camera_id: str = "y",
     save_states: bool = False,
+    capture_frames: bool = True,
 ) -> Dict[str, Any]:
     frames: List[np.ndarray] = []
     uprights: List[float] = []
@@ -253,11 +438,12 @@ def _capture_policy_rollout(
     qvel_list: List[np.ndarray] = []
 
     def on_frame(physics: Any) -> None:
-        frames.append(
-            np.ascontiguousarray(
-                physics.render(height=224, width=224, camera_id=camera_id), dtype=np.uint8
+        if capture_frames:
+            frames.append(
+                np.ascontiguousarray(
+                    physics.render(height=224, width=224, camera_id=camera_id), dtype=np.uint8
+                )
             )
-        )
         com_xy, up = extract_torso_snapshot(physics)
         coms.append(com_xy.copy())
         uprights.append(float(up))
@@ -283,9 +469,10 @@ def _capture_policy_rollout(
     dt = np.maximum(np.diff(times_arr), 1e-6)
     speeds = np.linalg.norm(np.diff(coms_arr, axis=0), axis=1) / dt
     return {
-        "frames": np.stack(frames, axis=0),  # (T+1, 224, 224, 3)
+        "frames": np.stack(frames, axis=0) if capture_frames else None,  # (T+1, 224, 224, 3)
         "uprights": np.asarray(uprights, dtype=np.float64),  # (T+1,)
         "speeds": speeds,  # (T,)
+        "times": times_arr,  # (T+1,), seconds
         "metrics": metrics,
         "qpos": np.stack(qpos_list, axis=0) if save_states else None,
         "qvel": np.stack(qvel_list, axis=0) if save_states else None,
@@ -450,6 +637,10 @@ def _score_pairs_all_models(
     dino_v1: Any,
     dino_v2: Any,
     device: torch.device,
+    vjepa_client: Optional[Any] = None,
+    vjepa_head: Optional[Any] = None,
+    vjepa_clips: Optional[np.ndarray] = None,
+    vjepa_batch_size: int = 4,
 ) -> Dict[str, np.ndarray]:
     """Score identical (f0, f1) uint8 RGB pairs (N, 224, 224, 3) with all scorers."""
     out: Dict[str, np.ndarray] = {}
@@ -482,6 +673,13 @@ def _score_pairs_all_models(
         out[f"{tag}_full"] = s_full.astype(np.float32)
         out[f"{tag}_static"] = u_st.astype(np.float32)
         out[f"{tag}_motion"] = u_mo.astype(np.float32)
+
+    if vjepa_client is not None or vjepa_head is not None or vjepa_clips is not None:
+        if vjepa_client is None or vjepa_head is None or vjepa_clips is None:
+            raise ValueError("V-JEPA scoring requires a client, head, and causal clips")
+        from hierarchical_dodont.vjepa_scorer import score_vjepa_clips
+
+        out.update(score_vjepa_clips(vjepa_client, vjepa_head, vjepa_clips, batch_size=vjepa_batch_size))
 
     return out
 
@@ -533,9 +731,110 @@ def _rollout_grouped_metrics(
     }
 
 
+def _score_rollouts_on_anchors(
+    rollouts: List[Dict[str, Any]],
+    anchors: Sequence[int],
+    *,
+    models: Dict[str, Any],
+    vjepa_client: Optional[Any] = None,
+    vjepa_head: Optional[Any] = None,
+    vjepa_fps: int = 25,
+    vjepa_batch_size: int = 4,
+) -> Dict[str, Dict[str, List[np.ndarray]]]:
+    """Score a frozen anchor set, using previous/current pairs and causal V-JEPA clips."""
+    from hierarchical_dodont.vjepa_scorer import build_causal_16frame_indices
+
+    anchor_array = np.asarray(anchors, dtype=np.int64)
+    if anchor_array.ndim != 1 or anchor_array.size == 0:
+        raise ValueError("anchors must be a nonempty one-dimensional sequence")
+    pair_prev: List[np.ndarray] = []
+    pair_curr: List[np.ndarray] = []
+    lengths: List[int] = []
+    for rollout in rollouts:
+        frames = rollout["frames"]
+        if frames is None or np.any(anchor_array <= 0) or np.any(anchor_array >= len(frames)):
+            raise ValueError("anchor pair falls outside a rollout")
+        pair_prev.append(frames[anchor_array - 1])
+        pair_curr.append(frames[anchor_array])
+        lengths.append(len(anchor_array))
+
+    pair_scores = _score_pairs_all_models(
+        np.concatenate(pair_prev, axis=0), np.concatenate(pair_curr, axis=0), **models
+    )
+    result: Dict[str, Dict[str, List[np.ndarray]]] = {
+        name: {"walk": [], "idle": [], "tumble": []} for name in pair_scores
+    }
+    offset = 0
+    for rollout, length in zip(rollouts, lengths):
+        stop = offset + length
+        for name, values in pair_scores.items():
+            result[name][rollout["regime"]].append(values[offset:stop])
+        offset = stop
+
+    if vjepa_client is not None or vjepa_head is not None:
+        if vjepa_client is None or vjepa_head is None:
+            raise ValueError("V-JEPA scoring requires both client and head")
+        from hierarchical_dodont.vjepa_scorer import score_vjepa_clips
+
+        vjepa_names = (
+            "vjepa_v2_static", "vjepa_v2_motion", "vjepa_v2_full",
+            "vjepa_v2_uniform_static", "vjepa_v2_uniform_motion", "vjepa_v2_uniform_full",
+        )
+        for name in vjepa_names:
+            result[name] = {"walk": [], "idle": [], "tumble": []}
+        for rollout in rollouts:
+            frames = rollout["frames"]
+            indices = build_causal_16frame_indices(len(frames), anchor_array, vjepa_fps)
+            model_chunks: Dict[str, List[np.ndarray]] = {name: [] for name in vjepa_names}
+            for start in range(0, len(anchor_array), vjepa_batch_size):
+                stop = min(len(anchor_array), start + vjepa_batch_size)
+                clips = np.ascontiguousarray(frames[indices[start:stop]])
+                chunk_scores = score_vjepa_clips(
+                    vjepa_client, vjepa_head, clips, batch_size=vjepa_batch_size
+                )
+                for name in vjepa_names:
+                    model_chunks[name].append(chunk_scores[name])
+            for name in vjepa_names:
+                result[name][rollout["regime"]].append(np.concatenate(model_chunks[name]))
+    return result
+
+
+def _quad_rollout_metrics(
+    per_regime_scores: Dict[str, Dict[str, List[np.ndarray]]]
+) -> Dict[str, Dict[str, Any]]:
+    metrics: Dict[str, Dict[str, Any]] = {
+        "walk_vs_tumble": {},
+        "walk_vs_idle": {},
+        "walk_vs_all_neg": {},
+        "per_regime_rollout_means": {},
+    }
+    for name, regimes in per_regime_scores.items():
+        walk_scores = regimes["walk"]
+        idle_scores = regimes["idle"]
+        tumble_scores = regimes["tumble"]
+        metrics["walk_vs_tumble"][name] = _rollout_grouped_metrics(walk_scores, tumble_scores, seed=1)
+        metrics["walk_vs_idle"][name] = _rollout_grouped_metrics(walk_scores, idle_scores, seed=2)
+        metrics["walk_vs_all_neg"][name] = _rollout_grouped_metrics(
+            walk_scores, tumble_scores + idle_scores, seed=3
+        )
+        metrics["per_regime_rollout_means"][name] = {
+            regime: {
+                "mean": float(np.mean([values.mean() for values in scores])),
+                "std": float(np.std([values.mean() for values in scores], ddof=0)),
+            }
+            for regime, scores in (("walk", walk_scores), ("idle", idle_scores), ("tumble", tumble_scores))
+        }
+    return metrics
+
+
 def _run_controlled_recolor_probe(
     walk_rollouts: List[Dict[str, Any]],
     tumble_rollouts: List[Dict[str, Any]],
+    *,
+    anchors: Optional[Sequence[int]] = None,
+    vjepa_client: Optional[Any] = None,
+    vjepa_head: Optional[Any] = None,
+    vjepa_batch_size: int = 4,
     **models: Any,
 ) -> Dict[str, Any]:
     """Render identical quad_target_long_light state trajectories with tan vs. red torso."""
@@ -553,28 +852,64 @@ def _run_controlled_recolor_probe(
             imgs.append(np.ascontiguousarray(phys.render(height=224, width=224, camera_id="y"), dtype=np.uint8))
         return np.stack(imgs, axis=0)
 
-    selected = [r for r in walk_rollouts if r["qpos"] is not None][:8] + [
-        r for r in tumble_rollouts if r["qpos"] is not None
-    ][:8]
-    labels = [1] * 8 + [0] * 8
+    selected_walk = [r for r in walk_rollouts if r["qpos"] is not None][:8]
+    selected_tumble = [r for r in tumble_rollouts if r["qpos"] is not None][:8]
+    selected = selected_walk + selected_tumble
+    labels = [1] * len(selected_walk) + [0] * len(selected_tumble)
+    if not selected_walk or not selected_tumble:
+        raise ValueError("controlled recolor probe requires at least one selected walk and tumble rollout")
 
     tan_f0s, tan_f1s, red_f0s, red_f1s = [], [], [], []
+    vjepa_names = (
+        "vjepa_v2_static", "vjepa_v2_motion", "vjepa_v2_full",
+        "vjepa_v2_uniform_static", "vjepa_v2_uniform_motion", "vjepa_v2_uniform_full",
+    )
+    tan_vjepa_scores: Dict[str, List[np.ndarray]] = {name: [] for name in vjepa_names}
+    red_vjepa_scores: Dict[str, List[np.ndarray]] = {name: [] for name in vjepa_names}
     lengths = []
+    anchor_array = None if anchors is None else np.asarray(anchors, dtype=np.int64)
     for r in selected:
         fr_tan = _render_traj(phys_tan, r["qpos"], r["qvel"])
         fr_red = _render_traj(phys_red, r["qpos"], r["qvel"])
-        tan_f0s.append(fr_tan[:-1])
-        tan_f1s.append(fr_tan[1:])
-        red_f0s.append(fr_red[:-1])
-        red_f1s.append(fr_red[1:])
-        lengths.append(len(fr_tan) - 1)
+        frame_indices = np.arange(1, len(fr_tan), dtype=np.int64) if anchor_array is None else anchor_array
+        tan_f0s.append(fr_tan[frame_indices - 1])
+        tan_f1s.append(fr_tan[frame_indices])
+        red_f0s.append(fr_red[frame_indices - 1])
+        red_f1s.append(fr_red[frame_indices])
+        lengths.append(len(frame_indices))
+        if vjepa_client is not None or vjepa_head is not None:
+            if vjepa_client is None or vjepa_head is None or anchor_array is None:
+                raise ValueError("matched-anchor V-JEPA recolor scoring requires client, head, and anchors")
+            from hierarchical_dodont.vjepa_scorer import build_causal_16frame_indices
+            from hierarchical_dodont.vjepa_scorer import score_vjepa_clips
+
+            window_indices = build_causal_16frame_indices(len(fr_tan), anchor_array, 25)
+            for start in range(0, len(anchor_array), vjepa_batch_size):
+                stop = min(len(anchor_array), start + vjepa_batch_size)
+                tan_clip_scores = score_vjepa_clips(
+                    vjepa_client, vjepa_head,
+                    np.ascontiguousarray(fr_tan[window_indices[start:stop]]),
+                    batch_size=vjepa_batch_size,
+                )
+                red_clip_scores = score_vjepa_clips(
+                    vjepa_client, vjepa_head,
+                    np.ascontiguousarray(fr_red[window_indices[start:stop]]),
+                    batch_size=vjepa_batch_size,
+                )
+                for name in vjepa_names:
+                    tan_vjepa_scores[name].append(tan_clip_scores[name])
+                    red_vjepa_scores[name].append(red_clip_scores[name])
 
     sc_tan = _score_pairs_all_models(
-        np.concatenate(tan_f0s, axis=0), np.concatenate(tan_f1s, axis=0), **models
+        np.concatenate(tan_f0s, axis=0), np.concatenate(tan_f1s, axis=0), **models,
     )
     sc_red = _score_pairs_all_models(
-        np.concatenate(red_f0s, axis=0), np.concatenate(red_f1s, axis=0), **models
+        np.concatenate(red_f0s, axis=0), np.concatenate(red_f1s, axis=0), **models,
     )
+    if vjepa_client is not None and vjepa_head is not None:
+        for name in vjepa_names:
+            sc_tan[name] = np.concatenate(tan_vjepa_scores[name])
+            sc_red[name] = np.concatenate(red_vjepa_scores[name])
 
     recolor_report: Dict[str, Any] = {}
     for mname in sc_tan:
@@ -595,15 +930,16 @@ def _run_controlled_recolor_probe(
         wr = np.concatenate(walk_red)
         shift_walk = float(np.mean(wr - wt))
         abs_shift_walk = float(np.mean(np.abs(wr - wt)))
+        auc_labels = [1] * len(walk_tan) + [0] * len(tumb_tan)
         auc_tan = float(
             roc_auc_score(
-                [1] * 8 + [0] * 8,
+                auc_labels,
                 [float(a.mean()) for a in walk_tan] + [float(a.mean()) for a in tumb_tan],
             )
         )
         auc_red = float(
             roc_auc_score(
-                [1] * 8 + [0] * 8,
+                auc_labels,
                 [float(a.mean()) for a in walk_red] + [float(a.mean()) for a in tumb_red],
             )
         )
@@ -618,7 +954,7 @@ def _run_controlled_recolor_probe(
     return recolor_report
 
 
-def _run_cheetah_flip_diagnostic(cache_dir: Path, **models: Any) -> Dict[str, Any]:
+def _run_legacy_cheetah_flip_diagnostic(cache_dir: Path, **models: Any) -> Dict[str, Any]:
     """Compare upright vs. flipped moving frames on cheetah at matched speed (|v| >= 1.5 m/s)."""
     pol, dim_opt, _disc, m_obs, s_obs, eps = _load_run_policy(cache_dir / "dino_v2_ratio025_cheetah")
     skill_bank = generate_skill_bank(num_skills=32, dim_option=dim_opt, seed=0)
@@ -674,6 +1010,179 @@ def _run_cheetah_flip_diagnostic(cache_dir: Path, **models: Any) -> Dict[str, An
         "n_flipped_pairs": len(fl_f0),
         "upright_mean_speed": float(np.mean(up_speeds)),
         "flipped_mean_speed": float(np.mean(fl_speeds)),
+        "per_model": per_model,
+    }
+
+
+def _run_cheetah_flip_diagnostic(
+    cache_dir: Path,
+    *,
+    vjepa_client: Optional[Any] = None,
+    vjepa_head: Optional[Any] = None,
+    vjepa_batch_size: int = 4,
+    **models: Any,
+) -> Dict[str, Any]:
+    """Strict B3 speed-matched upright/flipped diagnostic on 50 Hz full trajectories."""
+    from hierarchical_dodont.vjepa_scorer import build_causal_16frame_indices, score_vjepa_clips
+
+    pol, dim_opt, _disc, m_obs, s_obs, eps = _load_run_policy(cache_dir / "dino_v2_ratio025_cheetah")
+    skill_bank = generate_skill_bank(num_skills=32, dim_option=dim_opt, seed=0)
+    upright_candidates: List[Dict[str, Any]] = []
+    flipped_candidates: List[Dict[str, Any]] = []
+    observed_dts: List[float] = []
+    expected_dt = 0.02
+
+    for sid, skill in enumerate(skill_bank):
+        rollout = _capture_policy_rollout(
+            "cheetah",
+            pol,
+            skill,
+            obs_mean=m_obs,
+            obs_std=s_obs,
+            obs_norm_eps=eps,
+            reset_seed=101,
+            steps=200,
+            camera_id="side",
+            capture_frames=False,
+        )
+        times = rollout["times"]
+        if len(times) != 201 or len(rollout["uprights"]) != 201 or len(rollout["speeds"]) != 200:
+            raise RuntimeError(
+                "B3 requires exactly 201 timestamped cheetah frames (200 intervals); got {}".format(len(times))
+            )
+        dts = np.diff(times)
+        observed_dts.extend(dts.tolist())
+        if not np.allclose(dts, expected_dt, rtol=0.0, atol=1e-7):
+            raise RuntimeError(
+                "B3 requires 50 Hz frames (dt=0.02s); rollout {} has dt range {:.9f}..{:.9f}s".format(
+                    sid, float(dts.min()), float(dts.max())
+                )
+            )
+        for t in range(75, len(times)):
+            speed = float(rollout["speeds"][t - 1])
+            if abs(speed) < 1.5:
+                continue
+            candidate = {"rollout_id": "skill{:02d}".format(sid), "skill_index": sid, "t": t, "speed_mps": speed}
+            if rollout["uprights"][t] >= 0.70:
+                upright_candidates.append(candidate)
+            elif rollout["uprights"][t] <= 0.0:
+                flipped_candidates.append(candidate)
+
+    matches, shared_support = _greedy_match_speed_candidates(
+        upright_candidates, flipped_candidates, tolerance_mps=0.25, max_pairs=200
+    )
+    if not matches:
+        raise RuntimeError(
+            "B3 produced no 1-to-1 upright/flipped matches within 0.25 m/s on shared speed support"
+        )
+    selected_upright = [pair[0] for pair in matches]
+    selected_flipped = [pair[1] for pair in matches]
+    by_skill: Dict[int, List[Dict[str, Any]]] = {}
+    for candidate in selected_upright + selected_flipped:
+        by_skill.setdefault(int(candidate["skill_index"]), []).append(candidate)
+
+    for sid in sorted(by_skill):
+        rollout = _capture_policy_rollout(
+            "cheetah",
+            pol,
+            skill_bank[sid],
+            obs_mean=m_obs,
+            obs_std=s_obs,
+            obs_norm_eps=eps,
+            reset_seed=101,
+            steps=200,
+            camera_id="side",
+        )
+        frames = rollout["frames"]
+        if len(frames) != 201 or not np.allclose(np.diff(rollout["times"]), expected_dt, rtol=0.0, atol=1e-7):
+            raise RuntimeError("rerendered B3 trajectory changed its 201-frame 50 Hz contract")
+        candidates = sorted(by_skill[sid], key=lambda c: (int(c["t"]), str(c["rollout_id"])))
+        anchors = np.asarray([c["t"] for c in candidates], dtype=np.int64)
+        for candidate in candidates:
+            t = int(candidate["t"])
+            candidate["frame_prev"] = np.ascontiguousarray(frames[t - 2]).copy()
+            candidate["frame_curr"] = np.ascontiguousarray(frames[t]).copy()
+
+        if vjepa_client is not None or vjepa_head is not None:
+            if vjepa_client is None or vjepa_head is None:
+                raise ValueError("V-JEPA cheetah scoring requires both client and head")
+            window_indices = build_causal_16frame_indices(len(frames), anchors, 50)
+            for start in range(0, len(candidates), vjepa_batch_size):
+                stop = min(len(candidates), start + vjepa_batch_size)
+                clips = np.ascontiguousarray(frames[window_indices[start:stop]])
+                chunk_scores = score_vjepa_clips(
+                    vjepa_client, vjepa_head, clips, batch_size=vjepa_batch_size
+                )
+                for row, candidate in enumerate(candidates[start:stop]):
+                    candidate["vjepa_scores"] = {
+                        name: float(values[row]) for name, values in chunk_scores.items()
+                    }
+
+    ordered_candidates = selected_upright + selected_flipped
+    f0_all = np.stack([candidate["frame_prev"] for candidate in ordered_candidates], axis=0)
+    f1_all = np.stack([candidate["frame_curr"] for candidate in ordered_candidates], axis=0)
+    pair_scores = _score_pairs_all_models(f0_all, f1_all, **models)
+    if vjepa_client is not None and vjepa_head is not None:
+        vjepa_names = (
+            "vjepa_v2_static", "vjepa_v2_motion", "vjepa_v2_full",
+            "vjepa_v2_uniform_static", "vjepa_v2_uniform_motion", "vjepa_v2_uniform_full",
+        )
+        for name in vjepa_names:
+            pair_scores[name] = np.asarray(
+                [c["vjepa_scores"][name] for c in ordered_candidates], dtype=np.float32
+            )
+
+    n_pairs = len(matches)
+    labels = np.concatenate([np.ones(n_pairs), np.zeros(n_pairs)])
+    per_model: Dict[str, Any] = {}
+    for name, values in pair_scores.items():
+        per_model[name] = {
+            "auc_upright_vs_flipped": float(roc_auc_score(labels, values)),
+            "upright_mean": float(values[:n_pairs].mean()),
+            "flipped_mean": float(values[n_pairs:].mean()),
+        }
+
+    upright_speeds = np.asarray([c["speed_mps"] for c in selected_upright], dtype=np.float64)
+    flipped_speeds = np.asarray([c["speed_mps"] for c in selected_flipped], dtype=np.float64)
+    gaps = np.abs(upright_speeds - flipped_speeds)
+    return {
+        "sampling": {
+            "frames_per_rollout": 201,
+            "dt_seconds": expected_dt,
+            "fps": 50,
+            "observed_dt_min_seconds": float(np.min(observed_dts)),
+            "observed_dt_max_seconds": float(np.max(observed_dts)),
+            "pair_lag_frames": 2,
+            "pair_lag_seconds": 0.04,
+            "vjepa_history_frames": 16,
+            "candidate_anchor_min_t": 75,
+        },
+        "candidate_counts": {
+            "upright_before_matching": len(upright_candidates),
+            "flipped_before_matching": len(flipped_candidates),
+        },
+        "candidate_counts_in_shared_speed_support": {
+            "upright": sum(
+                1 for candidate in upright_candidates
+                if shared_support is not None and shared_support[0] <= candidate["speed_mps"] <= shared_support[1]
+            ),
+            "flipped": sum(
+                1 for candidate in flipped_candidates
+                if shared_support is not None and shared_support[0] <= candidate["speed_mps"] <= shared_support[1]
+            ),
+        },
+        "shared_speed_support_mps": list(shared_support) if shared_support is not None else None,
+        "speed_tolerance_mps": 0.25,
+        "n_matched_pairs": n_pairs,
+        "n_upright_anchors": n_pairs,
+        "n_flipped_anchors": n_pairs,
+        "upright_mean_speed_mps": float(upright_speeds.mean()),
+        "upright_speed_sd_mps": float(upright_speeds.std(ddof=0)),
+        "flipped_mean_speed_mps": float(flipped_speeds.mean()),
+        "flipped_speed_sd_mps": float(flipped_speeds.std(ddof=0)),
+        "mean_abs_speed_gap_mps": float(gaps.mean()),
+        "max_abs_speed_gap_mps": float(gaps.max()),
+        "mean_signed_speed_gap_upright_minus_flipped_mps": float((upright_speeds - flipped_speeds).mean()),
         "per_model": per_model,
     }
 
@@ -816,13 +1325,136 @@ def _plot_benchmark_figure(report: Dict[str, Any], out_path: Path) -> None:
     plt.close(fig)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache_dir", type=Path, default=_THIS_DIR / "artifacts" / "comparison_cache")
-    parser.add_argument("--out_dir", type=Path, default=_THIS_DIR / "artifacts" / "oscar_results")
-    parser.add_argument("--n_per_regime", type=int, default=16)
-    args = parser.parse_args()
+def _plot_vjepa_benchmark_figure(report: Dict[str, Any], out_path: Path) -> None:
+    """Render the matched-anchor, recolor, and speed-matched three-panel figure."""
+    order = [
+        ("rgb_dodont", "RGB DoDont"),
+        ("framediff", "FrameDiff"),
+        ("clip_raw", "CLIP raw"),
+        ("clip_jitter6", "CLIP jitter6"),
+        ("dino_v1_full", "DINO v1 full"),
+        ("dino_v1_static", "DINO v1 static"),
+        ("dino_v1_motion", "DINO v1 motion"),
+        ("dino_v2_full", "DINO v2 full"),
+        ("dino_v2_static", "DINO v2 static"),
+        ("dino_v2_motion", "DINO v2 motion"),
+        ("vjepa_v2_full", "V-JEPA center full"),
+        ("vjepa_v2_static", "V-JEPA center static"),
+        ("vjepa_v2_motion", "V-JEPA center motion"),
+        ("vjepa_v2_uniform_full", "V-JEPA uniform full"),
+        ("vjepa_v2_uniform_static", "V-JEPA uniform static"),
+        ("vjepa_v2_uniform_motion", "V-JEPA uniform motion"),
+    ]
+    short_labels = [
+        "RGB\nDoDont", "Frame\nDiff", "CLIP\nraw", "CLIP\njitter6",
+        "DINO1\nfull", "DINO1\nstatic", "DINO1\nmotion",
+        "DINO2\nfull", "DINO2\nstatic", "DINO2\nmotion",
+        "VJ-C\nfull", "VJ-C\nstatic", "VJ-C\nmotion",
+        "VJ-U\nfull", "VJ-U\nstatic", "VJ-U\nmotion",
+    ]
+    quad = report["quad_target_long_light"]
+    recolor = report["controlled_torso_recolor"]
+    cheetah = report["cheetah_speed_matched_flip_diagnostic"]
+    if "per_model" not in cheetah:
+        raise RuntimeError("cannot plot the V-JEPA benchmark without matched cheetah results")
 
+    plt.rcParams.update({"font.family": "DejaVu Sans", "axes.edgecolor": "#CBD5E1"})
+    fig, axes = plt.subplots(
+        1, 3, figsize=(25.0, 10.2), dpi=180,
+        gridspec_kw={"width_ratios": [2.45, 1.55, 1.55]},
+    )
+    fig.patch.set_facecolor("#FFFFFF")
+    for ax in axes:
+        ax.set_facecolor("#F8FAFC")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    # Panel A: rollout-grouped ROC-AUC on the exact shared 13-anchor grid.
+    ax = axes[0]
+    ax.grid(axis="y", linestyle="--", linewidth=0.6, alpha=0.55, color="#CBD5E1", zorder=0)
+    tasks = [
+        ("walk_vs_tumble", "Walk / tumble", "#0F766E"),
+        ("walk_vs_idle", "Walk / idle", "#2563EB"),
+        ("walk_vs_all_neg", "Walk / all negatives", "#D97706"),
+    ]
+    x = np.arange(len(order))
+    width = 0.24
+    for task_index, (task_key, task_label, color) in enumerate(tasks):
+        values = [quad[task_key][name]["rollout_auc"] for name, _ in order]
+        ax.bar(
+            x + (task_index - 1) * width, values, width=width,
+            color=color, edgecolor="#1E293B", linewidth=0.45, label=task_label, zorder=3,
+        )
+    ax.axhline(0.5, color="#DC2626", linestyle=":", linewidth=1.1, label="Chance (0.50)")
+    ax.set_xticks(x)
+    ax.set_xticklabels(short_labels, fontsize=8.2, color="#1E293B")
+    ax.set_ylim(0.0, 1.05)
+    ax.set_ylabel("Rollout-grouped ROC-AUC", fontsize=10, color="#1E293B")
+    ax.set_title("A. Red quadruped: matched-anchor rollout ROC-AUC", fontsize=12, fontweight="bold", pad=10)
+    ax.legend(loc="lower right", fontsize=8.4, frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1")
+
+    # Panel B: signed score shift and absolute paired difference on the walk trajectories.
+    ax = axes[1]
+    y = np.arange(len(order))
+    shifts = [recolor[name]["walk_shift_red_minus_tan"] for name, _ in order]
+    maes = [recolor[name]["walk_mae_red_vs_tan"] for name, _ in order]
+    colors = ["#0F766E" if abs(value) < 0.08 else "#DC2626" for value in shifts]
+    ax.grid(axis="x", linestyle="--", linewidth=0.6, alpha=0.55, color="#CBD5E1", zorder=0)
+    ax.barh(y, shifts, height=0.62, color=colors, alpha=0.9, edgecolor="#1E293B", linewidth=0.45, zorder=3)
+    ax.axvline(0.0, color="#0F172A", linewidth=1.0, zorder=4)
+    limit = max(0.30, max(abs(value) for value in shifts) * 1.45)
+    ax.set_xlim(-limit, limit)
+    for yi, (shift, mae) in enumerate(zip(shifts, maes)):
+        ax.text(
+            shift + (0.018 * limit if shift >= 0 else -0.018 * limit), yi,
+            "{:+.3f}  MAE {:.3f}".format(shift, mae),
+            ha="left" if shift >= 0 else "right", va="center", fontsize=7.2, color="#0F172A",
+        )
+    ax.set_yticks(y)
+    ax.set_yticklabels([label for _, label in order], fontsize=8.0, color="#1E293B")
+    ax.invert_yaxis()
+    ax.set_xlabel("Red minus tan mean score", fontsize=9.3)
+    ax.set_title("B. Controlled red-vs-tan recolor", fontsize=12, fontweight="bold", pad=10)
+
+    # Panel C: true speed-matched cheetah orientation diagnostic.
+    ax = axes[2]
+    aucs = [cheetah["per_model"][name]["auc_upright_vs_flipped"] for name, _ in order]
+    colors = ["#2563EB" if value >= 0.5 else "#D97706" for value in aucs]
+    ax.grid(axis="x", linestyle="--", linewidth=0.6, alpha=0.55, color="#CBD5E1", zorder=0)
+    ax.barh(y, aucs, height=0.62, color=colors, alpha=0.9, edgecolor="#1E293B", linewidth=0.45, zorder=3)
+    ax.axvline(0.5, color="#DC2626", linestyle=":", linewidth=1.1)
+    for yi, value in enumerate(aucs):
+        ax.text(min(value + 0.012, 0.975), yi, "{:.3f}".format(value), va="center", fontsize=7.8, color="#0F172A")
+    ax.set_xlim(0.0, 1.05)
+    ax.set_yticks(y)
+    ax.set_yticklabels([label for _, label in order], fontsize=8.0, color="#1E293B")
+    ax.invert_yaxis()
+    ax.set_xlabel("Anchor-level ROC-AUC", fontsize=9.3)
+    ax.set_title("C. Speed-matched cheetah upright vs. flipped", fontsize=12, fontweight="bold", pad=10)
+    ax.text(
+        0.02, -0.09,
+        "{} pairs | max speed gap ≤ {:.3f} m/s".format(
+            cheetah["n_matched_pairs"], cheetah["max_abs_speed_gap_mps"]
+        ),
+        transform=ax.transAxes, fontsize=8.0, color="#475569",
+    )
+
+    fig.suptitle(
+        "Offline Five-Family Visual Scorer Audit · frozen source-only scorers",
+        fontsize=15, fontweight="bold", color="#0F172A", y=0.99,
+    )
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.955), w_pad=2.1)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _run_benchmark_unlocked(
+    args: argparse.Namespace,
+    vjepa_client: Optional[Any] = None,
+    vjepa_head: Optional[Any] = None,
+) -> None:
+    include_vjepa = bool(args.include_vjepa)
     torch.set_num_threads(min(8, os.cpu_count() or 4))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -856,15 +1488,14 @@ def main() -> None:
     proto_cache = args.cache_dir / "clip" / "clip_8clip_prototypes.npz"
     if proto_cache.is_file():
         print("2. Loading cached CLIP 8-clip source prototypes:", proto_cache, flush=True)
-        z_npz = np.load(str(proto_cache))
-        clip_protos = {
-            "clip_raw": (z_npz["raw_do"].astype(np.float32), z_npz["raw_dont"].astype(np.float32)),
-            "clip_jitter6": (z_npz["jit_do"].astype(np.float32), z_npz["jit_dont"].astype(np.float32)),
-        }
+        clip_protos, clip_protos_sha256 = load_verified_clip_prototypes(
+            proto_cache, expected_sha256=args.clip_prototypes_sha256
+        )
     else:
         print("2. Fitting CLIP 8-clip source prototypes strictly on the 8 pinned quad_nominal clips...", flush=True)
         _f0_src, f1_src, y_src, _folds = _render_pinned_nominal_clips(DEFAULT_SOURCE_DIR)
         clip_protos = fit_clip_8clip_prototypes(clip_model, f1_src, y_src, device=device)
+        proto_cache.parent.mkdir(parents=True, exist_ok=True)
         np.savez(
             str(proto_cache),
             raw_do=clip_protos["clip_raw"][0],
@@ -872,6 +1503,7 @@ def main() -> None:
             jit_do=clip_protos["clip_jitter6"][0],
             jit_dont=clip_protos["clip_jitter6"][1],
         )
+        clip_protos_sha256 = sha256(proto_cache.read_bytes()).hexdigest()
 
     models_kw = dict(
         framediff_model=fd_model,
@@ -892,48 +1524,66 @@ def main() -> None:
             flush=True,
         )
 
-    print("4. Scoring all 48 held-out rollouts identically across all scorers...", flush=True)
     all_rollouts = regimes["walk"] + regimes["idle"] + regimes["tumble"]
-    f0_cat = np.concatenate([r["frames"][:-1] for r in all_rollouts], axis=0)
-    f1_cat = np.concatenate([r["frames"][1:] for r in all_rollouts], axis=0)
-    lengths = [len(r["frames"]) - 1 for r in all_rollouts]
-    raw_scores = _score_pairs_all_models(f0_cat, f1_cat, **models_kw)
-
-    per_regime_scores: Dict[str, Dict[str, List[np.ndarray]]] = {
-        m: {"walk": [], "idle": [], "tumble": []} for m in raw_scores
-    }
-    for mname, arr in raw_scores.items():
-        idx = 0
-        for r, L in zip(all_rollouts, lengths):
-            per_regime_scores[mname][r["regime"]].append(arr[idx : idx + L])
-            idx += L
-
-    quad_metrics: Dict[str, Dict[str, Any]] = {
-        "walk_vs_tumble": {},
-        "walk_vs_idle": {},
-        "walk_vs_all_neg": {},
-        "per_regime_rollout_means": {},
-    }
-    for mname in raw_scores:
-        w_sc = per_regime_scores[mname]["walk"]
-        i_sc = per_regime_scores[mname]["idle"]
-        t_sc = per_regime_scores[mname]["tumble"]
-        quad_metrics["walk_vs_tumble"][mname] = _rollout_grouped_metrics(w_sc, t_sc, seed=1)
-        quad_metrics["walk_vs_idle"][mname] = _rollout_grouped_metrics(w_sc, i_sc, seed=2)
-        quad_metrics["walk_vs_all_neg"][mname] = _rollout_grouped_metrics(w_sc, t_sc + i_sc, seed=3)
-        quad_metrics["per_regime_rollout_means"][mname] = {
-            reg: {
-                "mean": float(np.mean([a.mean() for a in lst])),
-                "std": float(np.std([a.mean() for a in lst], ddof=0)),
-            }
-            for reg, lst in (("walk", w_sc), ("idle", i_sc), ("tumble", t_sc))
+    full_quad_metrics: Optional[Dict[str, Dict[str, Any]]] = None
+    if not include_vjepa or args.include_full_crop:
+        print("4. Scoring all 48 held-out rollouts on every full-crop pair...", flush=True)
+        f0_cat = np.concatenate([r["frames"][:-1] for r in all_rollouts], axis=0)
+        f1_cat = np.concatenate([r["frames"][1:] for r in all_rollouts], axis=0)
+        lengths = [len(r["frames"]) - 1 for r in all_rollouts]
+        raw_scores = _score_pairs_all_models(f0_cat, f1_cat, **models_kw)
+        full_per_regime_scores: Dict[str, Dict[str, List[np.ndarray]]] = {
+            m: {"walk": [], "idle": [], "tumble": []} for m in raw_scores
         }
+        for mname, arr in raw_scores.items():
+            idx = 0
+            for r, length in zip(all_rollouts, lengths):
+                full_per_regime_scores[mname][r["regime"]].append(arr[idx : idx + length])
+                idx += length
+        full_quad_metrics = _quad_rollout_metrics(full_per_regime_scores)
+    elif include_vjepa:
+        print(
+            "4. Skipping 4,800 redundant full-crop CPU pairs; reusing the published legacy reference...",
+            flush=True,
+        )
 
-    print("5. Running controlled tan-vs-red torso recolor probe on identical state trajectories...", flush=True)
-    recolor_report = _run_controlled_recolor_probe(regimes["walk"], regimes["tumble"], **models_kw)
-
-    print("6. Running cross-embodiment cheetah upright-vs-flipped speed-matched diagnostic...", flush=True)
-    cheetah_diag = _run_cheetah_flip_diagnostic(args.cache_dir, **models_kw)
+    if include_vjepa:
+        print("5. Scoring all models on the exact 13-anchor matched quadruped grid...", flush=True)
+        matched_scores = _score_rollouts_on_anchors(
+            all_rollouts,
+            _quad_matched_anchor_grid(),
+            models=models_kw,
+            vjepa_client=vjepa_client,
+            vjepa_head=vjepa_head,
+            vjepa_fps=25,
+            vjepa_batch_size=args.vjepa_batch_size,
+        )
+        quad_metrics = _quad_rollout_metrics(matched_scores)
+        print("6. Running the 13-anchor controlled tan-vs-red torso recolor probe...", flush=True)
+        recolor_report = _run_controlled_recolor_probe(
+            regimes["walk"], regimes["tumble"],
+            anchors=_quad_matched_anchor_grid(),
+            vjepa_client=vjepa_client,
+            vjepa_head=vjepa_head,
+            vjepa_batch_size=args.vjepa_batch_size,
+            **models_kw
+        )
+        print("7. Running strict B3 50 Hz speed-matched cheetah diagnostic...", flush=True)
+        cheetah_diag = _run_cheetah_flip_diagnostic(
+            args.cache_dir,
+            vjepa_client=vjepa_client,
+            vjepa_head=vjepa_head,
+            vjepa_batch_size=args.vjepa_batch_size,
+            **models_kw
+        )
+    else:
+        if full_quad_metrics is None:
+            raise RuntimeError("legacy benchmark requires full-crop scores")
+        quad_metrics = full_quad_metrics
+        print("5. Running controlled tan-vs-red torso recolor probe on identical state trajectories...", flush=True)
+        recolor_report = _run_controlled_recolor_probe(regimes["walk"], regimes["tumble"], **models_kw)
+        print("6. Running legacy cross-embodiment cheetah diagnostic...", flush=True)
+        cheetah_diag = _run_legacy_cheetah_flip_diagnostic(args.cache_dir, **models_kw)
 
     report = {
         "protocol": {
@@ -945,10 +1595,19 @@ def main() -> None:
                 "framediff_sha256": fd_sha,
                 "rgb_dodont_sha256": dd_sha,
                 "clip_vit_b32_sha256": clip_sha,
+                "clip_prototypes_sha256": clip_protos_sha256,
                 "dino_v1_head_sha256": DINO_V1_SHA256,
                 "dino_v2_head_sha256": DINO_V2_SHA256,
                 "dino_backbone_sha256": DINO_VITS14_EXPECTED_SHA256,
             },
+            "matched_quad_anchor_crop_indices": _quad_matched_anchor_grid().tolist() if include_vjepa else None,
+            "matched_quad_anchor_source_indices": (
+                (_quad_matched_anchor_grid() + 100).tolist() if include_vjepa else None
+            ),
+            "matched_quad_anchor_mapping": (
+                "crop index + 100 = full rollout source frame index; each pair is previous/current frame"
+                if include_vjepa else None
+            ),
             "regime_physics_summary": {
                 rname: {
                     "n_rollouts": len(rlist),
@@ -963,19 +1622,50 @@ def main() -> None:
         "cheetah_speed_matched_flip_diagnostic": cheetah_diag,
     }
 
-    json_out = args.out_dir / "offline_4scorer_benchmark.json"
-    json_out.parent.mkdir(parents=True, exist_ok=True)
-    json_out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print("Wrote JSON:", json_out, flush=True)
+    if include_vjepa:
+        if vjepa_head is None or vjepa_client is None:
+            raise RuntimeError("include_vjepa requires an initialized V-JEPA head and sidecar")
+        report["protocol"]["scorer_digests"]["vjepa_head_sha256"] = vjepa_head.sha256
+        report["protocol"]["scorer_digests"]["vjepa_model_sha256"] = vjepa_head.model_sha256
+        report["protocol"]["vjepa_sampling"] = {
+            "quadruped_fps": 25,
+            "quadruped_history_frames": 16,
+            "cheetah_fps": 50,
+            "cheetah_history_frames": 16,
+            "full_crop_scored": bool(args.include_full_crop),
+        }
+        if full_quad_metrics is not None:
+            report["quad_target_long_light_full_crop"] = full_quad_metrics
+        else:
+            reference_path = resolve_published_benchmark_artifacts(
+                _THIS_DIR / "artifacts" / "oscar_results", "offline_4scorer_benchmark"
+            )[0]
+            if not reference_path.is_file():
+                raise FileNotFoundError(
+                    "legacy full-crop reference is missing and --include_full_crop was not requested: {}".format(
+                        reference_path
+                    )
+                )
+            legacy_bytes = reference_path.read_bytes()
+            report["legacy_full_crop_reference"] = {
+                "source_file": reference_path.name,
+                "sha256": sha256(legacy_bytes).hexdigest(),
+                "report": json.loads(legacy_bytes.decode("utf-8")),
+            }
 
-    fig_out = args.out_dir / "figures" / "offline_4scorer_benchmark.png"
-    _plot_benchmark_figure(report, fig_out)
-    print("Wrote figure:", fig_out, flush=True)
+    report_stem = "offline_5scorer_vjepa_benchmark" if include_vjepa else "offline_4scorer_benchmark"
+    plot_fn = _plot_vjepa_benchmark_figure if include_vjepa else _plot_benchmark_figure
+    manifest_path, bundle_json, bundle_fig = _publish_report_and_figure(
+        report, args.out_dir, report_stem, plot_fn
+    )
+    print("Wrote manifest:", manifest_path, flush=True)
+    print("Wrote JSON:", bundle_json, flush=True)
+    print("Wrote figure:", bundle_fig, flush=True)
 
-    print("\n=== ROLLOUT-GROUPED ROC-AUC ON UNSEEN quad_target_long_light (N=16/regime) ===")
-    print(f"{'Scorer':18s} | {'Walk vs Tumble':14s} | {'Walk vs Idle':14s} | {'Walk vs AllNeg':14s} | {'Red-Tan Shift':13s}")
-    print("-" * 84)
-    for mname in (
+    print("\n=== ROLLOUT-GROUPED ROC-AUC ON UNSEEN quad_target_long_light ===")
+    print(f"{'Scorer':26s} | {'Walk vs Tumble':14s} | {'Walk vs Idle':14s} | {'Walk vs AllNeg':14s} | {'Red-Tan Shift':13s} | {'Recolor MAE':11s}")
+    print("-" * 116)
+    scorer_order = (
         "rgb_dodont",
         "framediff",
         "clip_raw",
@@ -986,22 +1676,91 @@ def main() -> None:
         "dino_v2_static",
         "dino_v2_motion",
         "dino_v2_full",
-    ):
+        "vjepa_v2_full",
+        "vjepa_v2_static",
+        "vjepa_v2_motion",
+        "vjepa_v2_uniform_full",
+        "vjepa_v2_uniform_static",
+        "vjepa_v2_uniform_motion",
+    ) if include_vjepa else (
+        "rgb_dodont", "framediff", "clip_raw", "clip_jitter6",
+        "dino_v1_static", "dino_v1_motion", "dino_v1_full",
+        "dino_v2_static", "dino_v2_motion", "dino_v2_full",
+    )
+    for mname in scorer_order:
+        if mname not in quad_metrics["walk_vs_tumble"]:
+            continue
         wt = quad_metrics["walk_vs_tumble"][mname]["rollout_auc"]
         wi = quad_metrics["walk_vs_idle"][mname]["rollout_auc"]
         wa = quad_metrics["walk_vs_all_neg"][mname]["rollout_auc"]
         sh = recolor_report[mname]["walk_shift_red_minus_tan"]
-        print(f"{mname:18s} | {wt:14.4f} | {wi:14.4f} | {wa:14.4f} | {sh:+13.4f}")
+        mae = recolor_report[mname]["walk_mae_red_vs_tan"]
+        print(f"{mname:26s} | {wt:14.4f} | {wi:14.4f} | {wa:14.4f} | {sh:+13.4f} | {mae:11.4f}")
 
     if "per_model" in cheetah_diag:
+        n_upright = cheetah_diag.get("n_upright_anchors", cheetah_diag.get("n_upright_pairs"))
+        n_flipped = cheetah_diag.get("n_flipped_anchors", cheetah_diag.get("n_flipped_pairs"))
         print(
-            f"\n=== CHEETAH SPEED-MATCHED UPRIGHT vs FLIPPED (n={cheetah_diag['n_upright_pairs']} vs {cheetah_diag['n_flipped_pairs']}) ==="
+            f"\n=== CHEETAH SPEED-MATCHED UPRIGHT vs FLIPPED (n={n_upright} vs {n_flipped}) ==="
         )
-        for mname in ("rgb_dodont", "framediff", "clip_raw", "clip_jitter6", "dino_v2_static", "dino_v2_motion", "dino_v2_full"):
+        print(f"{'Scorer':26s} | {'AUC':8s} | {'Up mean':10s} | {'Flip mean':10s}")
+        for mname in scorer_order:
+            if mname not in cheetah_diag["per_model"]:
+                continue
             d = cheetah_diag["per_model"][mname]
             print(
-                f"{mname:18s} | AUC={d['auc_upright_vs_flipped']:.4f} | up={d['upright_mean']:+.3f} | flip={d['flipped_mean']:+.3f}"
+                f"{mname:26s} | {d['auc_upright_vs_flipped']:8.4f} | {d['upright_mean']:+10.4f} | {d['flipped_mean']:+10.4f}"
             )
+
+
+def _run_benchmark(
+    args: argparse.Namespace,
+    vjepa_client: Optional[Any] = None,
+    vjepa_head: Optional[Any] = None,
+) -> None:
+    report_stem = (
+        "offline_5scorer_vjepa_benchmark" if bool(args.include_vjepa)
+        else "offline_4scorer_benchmark"
+    )
+    with _exclusive_output_lock(args.out_dir, report_stem):
+        _run_benchmark_unlocked(args, vjepa_client=vjepa_client, vjepa_head=vjepa_head)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache_dir", type=Path, default=_THIS_DIR / "artifacts" / "comparison_cache")
+    parser.add_argument("--out_dir", type=Path, default=_THIS_DIR / "artifacts" / "oscar_results")
+    parser.add_argument("--n_per_regime", type=int, default=16)
+    parser.add_argument(
+        "--clip_prototypes_sha256", type=str, default=CLIP_PROTOTYPES_EXPECTED_SHA256,
+        help="expected SHA-256 for the cached CLIP prototype NPZ archive",
+    )
+    parser.add_argument("--include_vjepa", action="store_true")
+    parser.add_argument("--include_full_crop", action="store_true")
+    parser.add_argument(
+        "--vjepa_head", type=Path,
+        default=_THIS_DIR / "artifacts" / "scorers" / "vjepa_v2_head.pt",
+    )
+    parser.add_argument(
+        "--vjepa_python", type=Path,
+        default=_THIS_DIR.parents[1] / ".venv_vjepa" / "Scripts" / "python.exe",
+    )
+    parser.add_argument("--vjepa_batch_size", type=int, default=4)
+    args = parser.parse_args(argv)
+    if args.n_per_regime < 2:
+        parser.error("--n_per_regime must be at least 2")
+    if args.vjepa_batch_size <= 0:
+        parser.error("--vjepa_batch_size must be positive")
+
+    if args.include_vjepa:
+        from hierarchical_dodont.vjepa_scorer import VJEPASidecarClient, load_vjepa_head
+
+        head = load_vjepa_head(args.vjepa_head, expected_sha256=VJEPA_HEAD_SHA256)
+        client = VJEPASidecarClient(args.vjepa_python, internal_batch_size=min(4, args.vjepa_batch_size))
+        with client:
+            _run_benchmark(args, vjepa_client=client, vjepa_head=head)
+    else:
+        _run_benchmark(args)
 
 
 if __name__ == "__main__":

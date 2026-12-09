@@ -93,11 +93,29 @@ from hierarchical_dodont.online.wrappers import (  # noqa: E402
     CanonicalInfoWrapper,
     FlatStateObservationWrapper,
 )
+from hierarchical_dodont.vjepa_scorer import (  # noqa: E402
+    DEFAULT_VJEPA_HEAD_PATH,
+    DEFAULT_VJEPA_PYTHON,
+    VJEPA_MODEL_SHA256,
+    VJEPA_POOLINGS,
+    VJEPAFrameCaptureWrapper,
+    VJEPAScorerIntegrityError,
+    VJEPASidecarClient,
+    load_vjepa_head,
+    register_vjepa_client,
+    resolve_vjepa_anchor_stride,
+    unregister_vjepa_client,
+)
 
 
 DEFAULT_DODONT_CKPT = _PROJECT_DIR / "dodont-quadruped" / "checkpoints" / "dodont_scorer.pt"
 DEFAULT_EXP_DIR = _PKG_DIR / "exp"
 VALID_TARGET_NAMES = tuple(sorted(list(EMBODIMENT_REGISTRY.keys()) + ["cheetah", "walker"]))
+_FRAME_CAPTURE_SETTINGS = {
+    "cheetah": ("side", 0.02, 50),
+    "walker": ("side", 0.05, 20),
+}
+_QUADRUPED_FRAME_CAPTURE = ("y", 0.04, 25)
 
 
 def make_walker_dmc_env(
@@ -173,15 +191,17 @@ def make_target_env(
     obs_mean: Optional[np.ndarray] = None,
     obs_std: Optional[np.ndarray] = None,
     time_limit: float = 20.0,
+    use_vjepa_capture: bool = False,
 ) -> Any:
     """Build quadruped, cheetah, or walker env with the mode-appropriate wrapper stack."""
     if normalize_obs and encoder:
         raise ValueError("normalize_obs=True is only supported for state-based runs (encoder=0).")
     if normalize_obs and (obs_mean is None or obs_std is None):
         raise ValueError("obs_mean and obs_std are required when normalize_obs=True.")
-    if use_dino_capture:
+    if use_dino_capture or use_vjepa_capture:
         if encoder:
-            raise ValueError("guidance_mode='dino_additive' is explicitly scoped to encoder=0.")
+            mode = "vjepa_additive" if use_vjepa_capture else "dino_additive"
+            raise ValueError("guidance_mode={!r} requires encoder=0.".format(mode))
         if embodiment_name == "cheetah":
             base = dmc.make(
                 "cheetah_run_forward_color",
@@ -190,19 +210,24 @@ def make_target_env(
                 action_repeat=2,
                 seed=seed,
             )
-            env: Any = DinoFrameCaptureWrapper(
-                base, camera_id="side", expected_dt=0.02, frame_lag=2
-            )
         elif embodiment_name == "walker":
             base = make_walker_dmc_env(seed=seed, action_repeat=2, time_limit=25.0)
-            env = DinoFrameCaptureWrapper(
-                base, camera_id="side", expected_dt=0.05, frame_lag=1
-            )
         else:
             spec = get_embodiment(embodiment_name)
             base = make_quadruped_dmc_env(spec, seed=seed, action_repeat=2, time_limit=time_limit)
+        camera_id, expected_dt, fps_int = _FRAME_CAPTURE_SETTINGS.get(
+            embodiment_name, _QUADRUPED_FRAME_CAPTURE
+        )
+        if use_vjepa_capture:
+            env: Any = VJEPAFrameCaptureWrapper(
+                base, camera_id=camera_id, expected_dt=expected_dt, fps_int=fps_int
+            )
+        else:
             env = DinoFrameCaptureWrapper(
-                base, camera_id="y", expected_dt=0.04, frame_lag=1
+                base,
+                camera_id=camera_id,
+                expected_dt=expected_dt,
+                frame_lag=2 if embodiment_name == "cheetah" else 1,
             )
         env = FlatStateObservationWrapper(env)
         return consistent_normalize(
@@ -276,7 +301,7 @@ def make_target_env(
             action_repeat=2,
             seed=seed,
         )
-        env: Any = BodyOutcomeWrapper(base, scorer=None)
+        env = BodyOutcomeWrapper(base, scorer=None)
         if encoder:
             env = RenderWrapper(env)
             if frame_stack is not None and frame_stack > 1:
@@ -363,6 +388,16 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--allow_unpinned_dino", action="store_true")
     parser.add_argument("--dino_batch_size", type=int, default=256)
+    parser.add_argument("--vjepa_checkpoint", type=Path, default=DEFAULT_VJEPA_HEAD_PATH)
+    parser.add_argument("--expected_vjepa_sha256", type=str, default=None)
+    parser.add_argument("--expected_vjepa_model_sha256", type=str, default=VJEPA_MODEL_SHA256)
+    parser.add_argument("--vjepa_python", type=Path, default=DEFAULT_VJEPA_PYTHON)
+    parser.add_argument("--vjepa_model_dir", type=Path, default=None)
+    parser.add_argument("--vjepa_pooling", type=str, choices=VJEPA_POOLINGS, default="center_gauss")
+    parser.add_argument("--vjepa_batch_size", type=int, default=16)
+    parser.add_argument("--vjepa_internal_batch_size", type=int, default=8)
+    parser.add_argument("--vjepa_anchor_stride", type=int, default=None)
+    parser.add_argument("--allow_unpinned_vjepa", action="store_true")
     parser.add_argument("--ready_bundle", type=Path, default=None)
     parser.add_argument("--expected_ready_bundle_sha256", type=str, default=None)
 
@@ -444,6 +479,16 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
     dino_backbone_path: Optional[Path] = None
     dino_backbone_sha256 = ""
     verified_ready_bundle_sha256 = ""
+    use_vjepa_capture = args.guidance_mode == "vjepa_additive"
+    vjepa_head = None
+    vjepa_checkpoint_path: Optional[Path] = None
+    vjepa_head_sha256 = ""
+    vjepa_model_sha256 = ""
+    vjepa_client_token: Optional[str] = None
+    vjepa_pooling = getattr(args, "vjepa_pooling", "center_gauss")
+    vjepa_batch_size = getattr(args, "vjepa_batch_size", 16)
+    vjepa_internal_batch_size = getattr(args, "vjepa_internal_batch_size", 8)
+    vjepa_anchor_stride: Optional[int] = None
 
     normalizer_type = str(getattr(args, "normalizer_type", "off"))
     if normalizer_type not in ("off", "preset"):
@@ -491,23 +536,25 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
 
     if args.embodiment == "cheetah" and args.guidance_mode in ("dodont", "hierarchical_dodont"):
         raise ValueError(
-            "guidance_mode={!r} is quadruped-only; use 'metra', 'framediff_additive', or 'dino_additive' for cheetah.".format(
+            "guidance_mode={!r} is quadruped-only; use 'metra' or an additive mode for cheetah.".format(
                 args.guidance_mode
             )
         )
-    if args.embodiment == "walker" and args.guidance_mode not in ("metra", "dino_additive"):
+    if args.embodiment == "walker" and args.guidance_mode not in ("metra", "dino_additive", "vjepa_additive"):
         raise ValueError(
-            "embodiment='walker' only supports guidance_mode in ('metra', 'dino_additive'), got {!r}.".format(
+            "embodiment='walker' supports 'metra', 'dino_additive', and 'vjepa_additive', got {!r}.".format(
                 args.guidance_mode
             )
         )
-    if args.guidance_mode in ("framediff_additive", "dino_additive") and int(args.encoder) != 0:
+    if args.guidance_mode in ("framediff_additive", "dino_additive", "vjepa_additive") and int(args.encoder) != 0:
         raise ValueError(
             "guidance_mode={!r} requires --encoder 0.".format(args.guidance_mode)
         )
-    if args.guidance_mode == "dino_additive" and int(args.use_gpu) == 1 and not torch.cuda.is_available():
+    if args.guidance_mode in ("dino_additive", "vjepa_additive") and int(args.use_gpu) == 1 and device.type != "cuda":
         raise RuntimeError(
-            "guidance_mode='dino_additive' with --use_gpu 1 requires CUDA, but torch.cuda.is_available() is False."
+            "guidance_mode={!r} with --use_gpu 1 requires CUDA, but torch.cuda.is_available() is False.".format(
+                args.guidance_mode
+            )
         )
 
     if args.guidance_mode == "hierarchical_dodont":
@@ -632,6 +679,33 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
             device=device,
         )
         digest_pinned = exp_head is not None and exp_bb is not None
+    elif use_vjepa_capture:
+        exp_head = getattr(args, "expected_vjepa_sha256", None)
+        exp_model = getattr(args, "expected_vjepa_model_sha256", VJEPA_MODEL_SHA256)
+        if not (exp_head and exp_model) and not getattr(args, "allow_unpinned_vjepa", False):
+            raise ValueError(
+                "--expected_vjepa_sha256 and --expected_vjepa_model_sha256 are required "
+                "unless --allow_unpinned_vjepa is set."
+            )
+        if vjepa_pooling not in VJEPA_POOLINGS:
+            raise ValueError("--vjepa_pooling must be one of {}.".format(VJEPA_POOLINGS))
+        for flag, batch in (
+            ("--vjepa_batch_size", vjepa_batch_size),
+            ("--vjepa_internal_batch_size", vjepa_internal_batch_size),
+        ):
+            if type(batch) is not int or batch < 1:
+                raise ValueError("{} must be a positive integer.".format(flag))
+        _, _, fps_int = _FRAME_CAPTURE_SETTINGS.get(args.embodiment, _QUADRUPED_FRAME_CAPTURE)
+        vjepa_anchor_stride = resolve_vjepa_anchor_stride(
+            fps_int, getattr(args, "vjepa_anchor_stride", None)
+        )
+        vjepa_checkpoint_path = Path(getattr(args, "vjepa_checkpoint", DEFAULT_VJEPA_HEAD_PATH)).resolve()
+        vjepa_head = load_vjepa_head(vjepa_checkpoint_path, expected_sha256=exp_head)
+        vjepa_head_sha256 = vjepa_head.sha256
+        vjepa_model_sha256 = vjepa_head.model_sha256
+        if exp_model is not None and str(exp_model).strip().lower() != vjepa_model_sha256:
+            raise VJEPAScorerIntegrityError("Expected V-JEPA model SHA-256 does not match the head.")
+        digest_pinned = bool(exp_head and exp_model)
 
     timestamp = int(datetime.datetime.now().timestamp())
     if getattr(args, "run_name", None):
@@ -654,6 +728,7 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
         "measured_fallback_transitions": 0,
         "measured_behavior_warmup_transitions": 0,
         "measured_behavior_scored_transitions": 0,
+        "measured_vjepa_anchor_clips": 0,
         "post_warmup_abs_raw_reward_mean": None,
         "final_effective_behavior_lambda": None,
         "mean_effective_behavior_lambda": None,
@@ -666,7 +741,7 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
     use_dino_capture = args.guidance_mode == "dino_additive"
     use_body_outcome_wrapper = (
         args.embodiment in ("cheetah", "walker")
-        and args.guidance_mode not in ("framediff_additive", "dino_additive")
+        and args.guidance_mode not in ("framediff_additive", "dino_additive", "vjepa_additive")
     )
     make_env_fn = functools.partial(
         make_target_env,
@@ -680,6 +755,7 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
         framediff_expected_sha256=framediff_sha256 if framediff_sha256 else None,
         allow_unpinned_framediff=bool(getattr(args, "allow_unpinned_framediff", False)),
         use_dino_capture=use_dino_capture,
+        use_vjepa_capture=use_vjepa_capture,
         normalize_obs=normalize_obs,
         obs_mean=obs_mean,
         obs_std=obs_std,
@@ -690,7 +766,7 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
         name=exp_name,
         archive_launch_repo=False,
     )
-    def _run_experiment(ctxt: Any = None) -> None:
+    def _run_experiment(ctxt: Any = None) -> Optional[BaseException]:
         if ctxt is not None and getattr(ctxt, "snapshot_dir", None):
             actual_log_dir_holder[0] = Path(ctxt.snapshot_dir)
         dowel.logger.log("ARGS: " + str(args))
@@ -828,6 +904,13 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
             dino_scorer_sha256=dino_sha256,
             dino_backbone_sha256=dino_backbone_sha256,
             dino_batch_size=int(getattr(args, "dino_batch_size", 256)),
+            vjepa_client_token=vjepa_client_token,
+            vjepa_head=vjepa_head,
+            vjepa_head_sha256=vjepa_head_sha256,
+            vjepa_model_sha256=vjepa_model_sha256,
+            vjepa_pooling=vjepa_pooling,
+            vjepa_batch_size=vjepa_batch_size,
+            vjepa_anchor_stride=vjepa_anchor_stride,
             env_name=env_label,
             algo="metra",
             env_spec=env.spec,
@@ -893,7 +976,15 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
             n_workers=1 if args.local_sampler else args.n_parallel,
         )
         algo.option_policy.to(device)
-        runner.train(n_epochs=args.n_epochs, batch_size=args.traj_batch_size)
+        try:
+            runner.train(n_epochs=args.n_epochs, batch_size=args.traj_batch_size)
+        except BaseException as exc:
+            try:
+                runner._shutdown_worker()
+            finally:
+                env.close()
+            # Garage tears down its training logger only after the callback returns.
+            return exc
         # Save exact final trained policy checkpoint matched to final measured transitions
         final_ckpt_path = actual_log_dir_holder[0] / "option_policy_final.pt"
         torch.save(
@@ -926,6 +1017,7 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
         measured_stats_holder["measured_behavior_scored_transitions"] = int(
             algo.measured_behavior_scored_transitions
         )
+        measured_stats_holder["measured_vjepa_anchor_clips"] = algo.measured_vjepa_anchor_clips
         measured_stats_holder["post_warmup_abs_raw_reward_mean"] = (
             algo.post_warmup_abs_raw_reward_mean
         )
@@ -940,13 +1032,45 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
             algo.final_ema_behavior_score_std
         )
         measured_stats_holder["behavior_ratio_updates"] = int(algo.behavior_ratio_updates)
-        measured_stats_holder["replay_has_rgb"] = bool("dino_rgb" in getattr(replay_buffer, "_buffer", {}))
+        replay_keys = getattr(replay_buffer, "_buffer", {})
+        measured_stats_holder["replay_has_rgb"] = any(
+            key in replay_keys for key in ("dino_rgb", "vjepa_rgb")
+        )
         measured_stats_holder["sac_updates_ran"] = bool(
             algo.post_warmup_abs_raw_reward_mean is not None
         )
         env.close()
+        return None
 
-    _run_experiment()
+    vjepa_client = None
+    try:
+        if use_vjepa_capture:
+            vjepa_client = VJEPASidecarClient(
+                getattr(args, "vjepa_python", DEFAULT_VJEPA_PYTHON),
+                model_dir=getattr(args, "vjepa_model_dir", None),
+                expected_model_sha256=vjepa_model_sha256,
+                internal_batch_size=vjepa_internal_batch_size,
+            )
+            vjepa_client.__enter__()
+            if vjepa_client.model_sha256 != vjepa_model_sha256:
+                raise VJEPAScorerIntegrityError("V-JEPA sidecar model SHA-256 does not match the head.")
+            vjepa_client_token = register_vjepa_client(vjepa_client)
+        try:
+            experiment_error = _run_experiment()
+        finally:
+            if use_vjepa_capture:
+                # Garage's wrapper leaves the evaluation and plot outputs open.
+                dowel_wrapper.get_logger("eval").remove_all()
+                dowel_wrapper.get_logger("plot").remove_all()
+        if experiment_error is not None:
+            raise experiment_error
+    finally:
+        try:
+            if vjepa_client_token is not None:
+                unregister_vjepa_client(vjepa_client_token)
+        finally:
+            if vjepa_client is not None:
+                vjepa_client.close()
     actual_log_dir = actual_log_dir_holder[0]
 
     # Hash all saved option_policy checkpoints so Gate 1/3/4 can bind evaluation to manifest
@@ -994,6 +1118,17 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
     else:
         emb_spec_dict = get_embodiment(args.embodiment).to_dict()
 
+    if knowledge_package is not None:
+        preference_source = knowledge_package.provenance.get("preference_source")
+    elif use_vjepa_capture:
+        preference_source = "vjepa2_{}_quad_nominal_8clips".format(vjepa_pooling)
+    else:
+        preference_source = {
+            "dodont": "dodont_binary_clips",
+            "framediff_additive": "framediff_quad_nominal_8clips",
+            "dino_additive": "dinov2_quad_nominal_8clips",
+        }.get(args.guidance_mode)
+
     manifest: Dict[str, Any] = {
         "exp_name": exp_name,
         "log_dir": str(actual_log_dir),
@@ -1027,6 +1162,7 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
         "fallback_rate": fallback_rate,
         "measured_behavior_warmup_transitions": measured_beh_wu,
         "measured_behavior_scored_transitions": measured_beh_sc,
+        "measured_vjepa_anchor_clips": measured_stats_holder["measured_vjepa_anchor_clips"],
         "behavior_warmup_rate": behavior_warmup_rate,
         "post_warmup_abs_raw_reward_mean": abs_raw_mean,
         "recommended_behavior_lambda_25pct": rec_lambda,
@@ -1064,6 +1200,14 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
             str(dino_backbone_path) if dino_backbone_path is not None else None
         ),
         "dino_backbone_sha256": dino_backbone_sha256,
+        "vjepa_checkpoint_path": str(vjepa_checkpoint_path) if vjepa_checkpoint_path else None,
+        "vjepa_head_sha256": vjepa_head_sha256,
+        "vjepa_model_sha256": vjepa_model_sha256,
+        "vjepa_pooling": vjepa_pooling if use_vjepa_capture else None,
+        "vjepa_anchor_stride": vjepa_anchor_stride,
+        "vjepa_batch_size": vjepa_batch_size if use_vjepa_capture else None,
+        "vjepa_internal_batch_size": vjepa_internal_batch_size if use_vjepa_capture else None,
+        "replay_has_rgb": measured_stats_holder["replay_has_rgb"],
         "ready_bundle_sha256": verified_ready_bundle_sha256,
         "execution_env": {
             "device": str(device.type),
@@ -1073,6 +1217,9 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
             "mujoco_gl": str(os.environ.get("MUJOCO_GL", "")).lower(),
             "replay_has_rgb": bool(measured_stats_holder.get("replay_has_rgb", False)),
             "sac_updates_ran": bool(measured_stats_holder.get("sac_updates_ran", False)),
+            "vjepa_batch_size": vjepa_batch_size if use_vjepa_capture else None,
+            "vjepa_pooling": vjepa_pooling if use_vjepa_capture else None,
+            "vjepa_anchor_stride": vjepa_anchor_stride,
             "dino_batch_size": (
                 int(getattr(args, "dino_batch_size", 256))
                 if args.guidance_mode == "dino_additive"
@@ -1117,23 +1264,7 @@ def run_online_training(args: argparse.Namespace) -> Dict[str, Any]:
         "package_sha256": package_sha256,
         "dodont_scorer_sha256": dodont_sha256,
         "digest_pinned": bool(digest_pinned),
-        "preference_source": (
-            knowledge_package.provenance.get("preference_source")
-            if knowledge_package is not None
-            else (
-                "dodont_binary_clips"
-                if args.guidance_mode == "dodont"
-                else (
-                    "framediff_quad_nominal_8clips"
-                    if args.guidance_mode == "framediff_additive"
-                    else (
-                        "dinov2_quad_nominal_8clips"
-                        if args.guidance_mode == "dino_additive"
-                        else None
-                    )
-                )
-            )
-        ),
+        "preference_source": preference_source,
         "active_phases": (
             dict(knowledge_package.active_phases)
             if knowledge_package is not None

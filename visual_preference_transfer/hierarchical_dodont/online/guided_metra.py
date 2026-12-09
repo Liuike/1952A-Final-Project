@@ -24,6 +24,11 @@ from hierarchical_dodont.dino_scorer import score_dino_epoch_paths
 from hierarchical_dodont.dodont_bridge import DoDontScorer, score_rgb_pairs
 from hierarchical_dodont.knowledge_package import FrozenKnowledgePackage
 from hierarchical_dodont.router import FSMState
+from hierarchical_dodont.vjepa_scorer import (
+    VJEPA_POOLINGS,
+    get_vjepa_client,
+    score_vjepa_epoch_paths,
+)
 
 
 VALID_GUIDANCE_MODES = (
@@ -32,8 +37,9 @@ VALID_GUIDANCE_MODES = (
     "hierarchical_dodont",
     "framediff_additive",
     "dino_additive",
+    "vjepa_additive",
 )
-ADDITIVE_GUIDANCE_MODES = ("framediff_additive", "dino_additive")
+ADDITIVE_GUIDANCE_MODES = ("framediff_additive", "dino_additive", "vjepa_additive")
 MIN_BEHAVIOR_RATIO_MOMENTUM = 1e-6
 
 
@@ -184,6 +190,13 @@ class GuidedMETRA(METRA):
         dino_scorer_sha256: str = "",
         dino_backbone_sha256: str = "",
         dino_batch_size: int = 256,
+        vjepa_client_token: Optional[str] = None,
+        vjepa_head: Optional[Any] = None,
+        vjepa_pooling: str = "center_gauss",
+        vjepa_head_sha256: str = "",
+        vjepa_model_sha256: str = "",
+        vjepa_batch_size: int = 16,
+        vjepa_anchor_stride: Optional[int] = None,
         max_live_episodes: Optional[int] = None,
         **kwargs: Any,
     ) -> None:
@@ -212,6 +225,18 @@ class GuidedMETRA(METRA):
         self.dino_batch_size = int(dino_batch_size)
         self._last_dino_static_mean: float = 0.0
         self._last_dino_motion_mean: float = 0.0
+        if vjepa_client_token is not None and not isinstance(vjepa_client_token, str):
+            raise TypeError("vjepa_client_token must be a registry token string.")
+        self._vjepa_client_token = vjepa_client_token
+        self.vjepa_head = vjepa_head
+        self.vjepa_pooling = vjepa_pooling
+        self.vjepa_head_sha256 = str(vjepa_head_sha256)
+        self.vjepa_model_sha256 = str(vjepa_model_sha256)
+        self.vjepa_batch_size = vjepa_batch_size
+        self.vjepa_anchor_stride = vjepa_anchor_stride
+        self._last_vjepa_static_mean: float = 0.0
+        self._last_vjepa_motion_mean: float = 0.0
+        self._last_vjepa_anchor_clips: int = 0
         self.max_live_episodes = (
             int(max_live_episodes) if max_live_episodes is not None else None
         )
@@ -241,6 +266,12 @@ class GuidedMETRA(METRA):
                         "dino_scorer is required when guidance_mode='dino_additive'."
                     )
                 self.dino_scorer.eval().requires_grad_(False)
+            elif self.guidance_mode == "vjepa_additive":
+                if self.vjepa_head is None or not self._vjepa_client_token:
+                    raise ValueError("V-JEPA guidance requires a head and a sidecar registry token.")
+                if self.vjepa_pooling not in VJEPA_POOLINGS:
+                    raise ValueError("vjepa_pooling must be one of {}.".format(VJEPA_POOLINGS))
+                self.vjepa_head.eval().requires_grad_(False)
             self._window_size = 1
         else:
             self._window_size = 1
@@ -253,6 +284,7 @@ class GuidedMETRA(METRA):
         self.measured_fallback_transitions: int = 0
         self.measured_behavior_warmup_transitions: int = 0
         self.measured_behavior_scored_transitions: int = 0
+        self.measured_vjepa_anchor_clips: int = 0
         self._post_warmup_abs_raw_r_sum: float = 0.0
         self._post_warmup_abs_raw_r_count: int = 0
         # Bias-corrected slow-EMA std scaling state (detached, SAC-only)
@@ -289,6 +321,11 @@ class GuidedMETRA(METRA):
             for p in self.dino_scorer.parameters():
                 if p.requires_grad:
                     raise RuntimeError("dino_scorer parameter has requires_grad=True.")
+                frozen_ids.add(id(p))
+        if getattr(self, "vjepa_head", None) is not None:
+            for p in self.vjepa_head.parameters():
+                if p.requires_grad:
+                    raise RuntimeError("vjepa_head parameter has requires_grad=True.")
                 frozen_ids.add(id(p))
 
         if not frozen_ids:
@@ -483,7 +520,7 @@ class GuidedMETRA(METRA):
         return paths
 
     def process_samples(self, paths: List[Dict[str, Any]]) -> Dict[str, List[np.ndarray]]:
-        """Score hierarchical fragments in sorted episode order, preserving original path order."""
+        """Score rollouts before building transition data in the original path order."""
         path_list = list(paths)
 
         # For dino_additive, pop raw RGB from env_infos BEFORE super().process_samples()
@@ -501,10 +538,26 @@ class GuidedMETRA(METRA):
             for p in path_list:
                 if "dino_rgb" in p.get("env_infos", {}):
                     raise RuntimeError("dino_rgb leaked past epoch scoring into path env_infos.")
+        if self.guidance_mode == "vjepa_additive" and path_list:
+            assert self._vjepa_client_token is not None and self.vjepa_head is not None
+            vjepa_stats = score_vjepa_epoch_paths(
+                get_vjepa_client(self._vjepa_client_token),
+                self.vjepa_head,
+                path_list,
+                pooling=self.vjepa_pooling,
+                batch_size=self.vjepa_batch_size,
+                anchor_stride=self.vjepa_anchor_stride,
+            )
+            self._last_vjepa_static_mean = float(vjepa_stats["vjepa_static_mean"])
+            self._last_vjepa_motion_mean = float(vjepa_stats["vjepa_motion_mean"])
+            self._last_vjepa_anchor_clips = int(vjepa_stats["vjepa_anchor_clips"])
+            if any("vjepa_rgb" in p["env_infos"] for p in path_list):
+                raise RuntimeError("vjepa_rgb leaked past epoch scoring into path env_infos.")
 
         data = super().process_samples(path_list)
-        if "dino_rgb" in data:
-            raise RuntimeError("dino_rgb must never enter replay data.")
+        for rgb_key in ("dino_rgb", "vjepa_rgb"):
+            if rgb_key in data:
+                raise RuntimeError("{} must never enter replay data.".format(rgb_key))
 
         # Pre-score hierarchical fragments in chronological (episode_uid, episode_step) order
         # and map results back to original indices so replay insertion order is unchanged.
@@ -557,7 +610,7 @@ class GuidedMETRA(METRA):
                 if "behavior_score" not in env_infos:
                     raise KeyError(
                         "behavior_score missing from env_infos; wrap env with "
-                        "FrameDiffOutcomeWrapper or DinoFrameCaptureWrapper for guidance_mode={!r}.".format(
+                        "the capture or scoring wrapper for guidance_mode={!r}.".format(
                             self.guidance_mode
                         )
                     )
@@ -584,6 +637,8 @@ class GuidedMETRA(METRA):
                     "behavior_prob": b_probs,
                     "behavior_warmup": b_warmups,
                 }
+                if self.guidance_mode == "vjepa_additive":
+                    g["vjepa_is_anchor"] = env_infos["vjepa_is_anchor"]
             else:
                 g = {
                     "guidance_weights": np.ones(T, dtype=np.float32),
@@ -615,6 +670,11 @@ class GuidedMETRA(METRA):
             sc_total = sum(int(len(w)) for w in path_data["behavior_warmup"])
             self.measured_behavior_warmup_transitions += wu_total
             self.measured_behavior_scored_transitions += sc_total
+        # METRA also calls process_samples for evaluation. Count only training paths,
+        # and keep these accounting flags out of replay.
+        if "vjepa_is_anchor" in path_data:
+            anchors = path_data.pop("vjepa_is_anchor")
+            self.measured_vjepa_anchor_clips += sum(int(np.count_nonzero(a)) for a in anchors)
         return super()._train_once_inner(path_data)
 
     @property
@@ -807,6 +867,10 @@ class GuidedMETRA(METRA):
                 tensors["DinoMotionMean"] = torch.tensor(
                     self._last_dino_motion_mean, device=raw_r.device, dtype=raw_r.dtype
                 )
+            elif self.guidance_mode == "vjepa_additive":
+                tensors["VJEPAStaticMean"] = raw_r.new_tensor(self._last_vjepa_static_mean)
+                tensors["VJEPAMotionMean"] = raw_r.new_tensor(self._last_vjepa_motion_mean)
+                tensors["VJEPAAnchorClips"] = raw_r.new_tensor(self._last_vjepa_anchor_clips)
             return
 
         if self.guidance_mode == "metra" or "guidance_weights" not in v:
