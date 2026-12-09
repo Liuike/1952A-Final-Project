@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #SBATCH --job-name=vjepa-v2-ratio025-pilot-l40s
-#SBATCH --partition=gpu
+#SBATCH --partition=gpu-debug
 #SBATCH --gres=gpu:l40s:1
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=6
-#SBATCH --mem=48G
-#SBATCH --time=01:00:00
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --time=00:55:00
 #SBATCH --array=0-1%2
 #SBATCH --output=/oscar/scratch/ezhan153/metra-quadruped-1952a/logs/%x_%A_%a.out
 #SBATCH --error=/oscar/scratch/ezhan153/metra-quadruped-1952a/logs/%x_%A_%a.err

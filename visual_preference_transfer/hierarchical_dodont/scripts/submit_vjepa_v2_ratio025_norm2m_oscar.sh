@@ -77,6 +77,9 @@ fi
 if [[ -n "${TIME_LIMIT:-}" ]]; then
     SUBMIT_COMMAND+=(--time="$TIME_LIMIT")
 fi
+if [[ -n "${DEPENDENCY_SPEC:-}" ]]; then
+    SUBMIT_COMMAND+=(--dependency="$DEPENDENCY_SPEC")
+fi
 SUBMIT_COMMAND+=("$SBATCH_SCRIPT")
 
 printf -v FINAL_SUBMIT_COMMAND "%q " "${SUBMIT_COMMAND[@]}"
